@@ -1,4 +1,5 @@
 import ownerHTML from "./dueno.html";
+import {mpConfig,mpModeId,emailOK,orderIdOK,checkoutURL,orderBody,mpFetch,validWebhook,verifiedOrder,providerPaid,amountCents} from "./mp.js";
 import {insight,canTopic,serviceProfile} from "./insights.js";
 import {serve,allowedRoute,scopeHeader} from "./routing.js";
 
@@ -81,6 +82,9 @@ export class NuevaAgenda {
     this.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS appointment_request_key ON appointments(request_key) WHERE request_key IS NOT NULL");
     this.sql.exec("CREATE TABLE IF NOT EXISTS attendance(barber TEXT NOT NULL,day TEXT NOT NULL,started INTEGER NOT NULL DEFAULT 0,ended INTEGER NOT NULL DEFAULT 0,absent INTEGER NOT NULL DEFAULT 0,reason TEXT NOT NULL DEFAULT '',PRIMARY KEY(barber,day))");
     this.sql.exec("CREATE INDEX IF NOT EXISTS attendance_range ON attendance(day,barber)");
+    // Additive ledger: Mercado Pago has its own immutable reservation-to-order identity.
+    this.sql.exec("CREATE TABLE IF NOT EXISTS mp_orders(appointment TEXT PRIMARY KEY, lookup TEXT UNIQUE NOT NULL, email_hash TEXT NOT NULL, mode TEXT NOT NULL, origin TEXT NOT NULL, amount INTEGER NOT NULL, order_id TEXT UNIQUE, checkout_url TEXT, state TEXT NOT NULL DEFAULT 'creating', provider_status TEXT NOT NULL DEFAULT '', provider_detail TEXT NOT NULL DEFAULT '', captured INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL, last_checked INTEGER NOT NULL DEFAULT 0, provider_updated INTEGER NOT NULL DEFAULT 0, review INTEGER NOT NULL DEFAULT 0, next_check INTEGER NOT NULL DEFAULT 0)");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS mp_pending ON mp_orders(next_check)");
   }
   rows(q,...a){return this.sql.exec(q,...a).toArray()}
   row(q,...a){return this.rows(q,...a)[0]||null}
@@ -131,26 +135,163 @@ export class NuevaAgenda {
     for(const peer of group?this.ctx.getWebSockets(group):this.ctx.getWebSockets())try{peer.send("refresh")}catch{}
   }
   bookingReply(t,b,status=201){return json({ok:true,reference:t.id,status:t.status,expires:t.expires,service:t.service_name,price:t.price,min:t.duration,barber:b.name,day:t.day,start:t.start},status)}
-  create(p,who){
+  create(p,who,payment=null){
     const b=this.staffInfo(p.barber),s=catalog(p.service),client=txt(p.customer,70),tel=phone(p.phone);
     if(!b?.active||!s||!client||!tel||!dateOK(p.day)||!int(p.start,0,1439))return error("Revisá cliente, teléfono, servicio y horario.");
     if(who?.role==="staff"&&who.id!==b.id)return error("Acceso restringido.",403);
     if(p.request_id!==undefined&&!uuid(p.request_id))return error("Referencia de solicitud inválida.");
-    const key=p.request_id?((who?.role||"client")+":"+p.request_id):null;
+    const key=p.request_id?((payment?"client-mp":who?.role||"client")+":"+p.request_id):null;
     const previous=key?this.row("SELECT * FROM appointments WHERE request_key=?",key):null;
     if(previous){
       if(previous.barber!==b.id||previous.service!==s.id||previous.day!==p.day||previous.start!==p.start||previous.customer!==client||previous.phone!==tel)return error("Los datos cambiaron. Iniciá una nueva solicitud.",409);
       if(["expired","cancelled","absent"].includes(previous.status))return error("La solicitud anterior ya no está activa. Elegí un horario nuevo.",409);
       return this.bookingReply(previous,b,200);
     }
-    const id=crypto.randomUUID(),status=who?"booked":"pending",expires=who?0:Date.now()+20*60000;
+    if(payment&&p.day===today()&&p.start<minuteNow()+30)return error("Para pagar online elegí un turno con al menos 30 minutos de anticipación. También podés consultar por WhatsApp.",409);
+    const id=crypto.randomUUID(),status=who?"booked":"pending",expires=who?0:Date.now()+(payment?25:20)*60000;
     const inserted=this.ctx.storage.transactionSync(()=>{
       this.expire();
       if(!this.slots(b.id,s.id,p.day).includes(p.start))return false;
-      return this.run("INSERT INTO appointments(id,barber,service,service_name,price,duration,day,start,customer,phone,status,expires,created,commission,request_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",id,b.id,s.id,s.name,s.price,s.min,p.day,p.start,client,tel,status,expires,Date.now(),b.commission,key)>0
+      const added=this.run("INSERT INTO appointments(id,barber,service,service_name,price,duration,day,start,customer,phone,status,expires,created,commission,request_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",id,b.id,s.id,s.name,s.price,s.min,p.day,p.start,client,tel,status,expires,Date.now(),b.commission,key)>0;
+      if(added&&payment)this.run("INSERT INTO mp_orders(appointment,lookup,email_hash,mode,origin,amount,created) VALUES(?,?,?,?,?,?,?)",id,token(),payment.emailHash,payment.mode,payment.origin,s.price,Date.now());
+      return added
     });
     if(!inserted)return error("El horario ya no está disponible. Elegí otro.",409);
     this.broadcast();return this.bookingReply(this.row("SELECT * FROM appointments WHERE id=?",id),b,201);
+  }
+  mpFeatures(){const c=mpConfig(this.env);return {enabled:!!c,mode:c?.mode||"disabled"}}
+  mpInfo(id){return this.row("SELECT * FROM mp_orders WHERE appointment=?",id)}
+  mpView(m,t,showLink=false){
+    // No name, phone, email, order token or private appointment data in this public reply.
+    let state=m.state;if((state==="checkout"||state==="creating"||state==="processing")&&t.status==="expired")state="expired";
+    return {ok:true,payment:state,mode:m.mode,amount:m.amount,service:t.service_name,day:t.day,start:t.start,reference:t.id,expires:t.expires,booking:t.status,lookup:m.lookup,checkout:showLink&&state==="checkout"&&t.expires>Date.now()?checkoutURL(m.checkout_url):null,review:!!m.review};
+  }
+  async startMP(req,p){
+    const cfg=mpConfig(this.env);
+    if(!cfg)return error("Mercado Pago todavía no está habilitado. Podés solicitar tu turno por WhatsApp.",503);
+    if(!uuid(p.request_id)||!emailOK(p.email))return error("Ingresá un correo válido para el pago y volvé a intentar.");
+    if(!await this.permit(req,"mp-start",5,900000))return error("Demasiadas solicitudes de pago. Probá en unos minutos.",429);
+    const email=p.email.trim(),emailHash=await hash(email.toLowerCase()),origin=new URL(req.url).origin;
+    const created=await this.create(p,null,{emailHash,mode:cfg.mode,origin}).json();
+    if(!created.ok)return error(created.error||"No se pudo reservar ese turno.",409);
+    const t=this.row("SELECT * FROM appointments WHERE id=?",created.reference),m=this.mpInfo(t.id);
+    if(!m||m.email_hash!==emailHash||m.mode!==cfg.mode||m.origin!==origin)return error("La solicitud de pago no coincide.",409);
+    if(m.order_id||m.state!=="creating")return json(this.mpView(m,t,true),200);
+    const result=await mpFetch(cfg,"/v1/orders",{method:"POST",body:orderBody(t,m,email,origin),key:t.id});
+    if(!result.ok){
+      // A network/5xx/429 failure is ambiguous: retain the same idempotent attempt, never create a second order.
+      if([400,401,403,422].includes(result.status)){
+        this.ctx.storage.transactionSync(()=>{
+          const current=this.mpInfo(t.id);
+          if(current?.state==="creating"&&!current.order_id){this.run("UPDATE mp_orders SET state='failed',provider_status='rejected',review=0 WHERE appointment=?",t.id);this.run("UPDATE appointments SET status='cancelled',expires=0,version=version+1 WHERE id=? AND status='pending'",t.id)}
+        });this.broadcast();
+        return error("Mercado Pago no pudo crear el pago. No se realizó un cobro. Elegí otro horario o contactá al local.",422);
+      }
+      return json({...this.mpView(this.mpInfo(t.id),this.row("SELECT * FROM appointments WHERE id=?",t.id)),message:"No pudimos comprobar la creación. Volvé a intentar con los mismos datos; no se hará una segunda order."},202);
+    }
+    const order=result.value,link=checkoutURL(order?.checkout_url);
+    if(!verifiedOrder(order,m,t)||!link){
+      this.run("UPDATE mp_orders SET state='review',review=1,checkout_url=NULL,provider_detail='respuesta_no_verificada' WHERE appointment=?",t.id);
+      return error("No se pudo verificar la order. No pagues por otro enlace; consultá al local.",503);
+    }
+    const current=this.mpInfo(t.id);
+    if(current.order_id&&current.order_id!==order.id)return error("Order inconsistente. Consultá al local.",409);
+    this.run("UPDATE mp_orders SET order_id=?,checkout_url=?,state=CASE WHEN state='creating' THEN 'checkout' ELSE state END,provider_status=?,next_check=CASE WHEN next_check=0 THEN ? ELSE next_check END WHERE appointment=?",order.id,link,order.status||"created",Date.now()+60000,t.id);
+    await this.scheduleMP();
+    return json(this.mpView(this.mpInfo(t.id),this.row("SELECT * FROM appointments WHERE id=?",t.id),true),201);
+  }
+  async scheduleMP(){
+    const next=this.row("SELECT MIN(next_check) AS n FROM mp_orders WHERE next_check>0")?.n;
+    if(next&&this.ctx.storage.setAlarm){
+      const old=await this.ctx.storage.getAlarm?.();
+      if(!old||old<=Date.now()||old>next)await this.ctx.storage.setAlarm(Math.max(Date.now()+1000,next));
+    }
+  }
+  async alarm(){
+    if(this.expire())this.broadcast();
+    const cfg=mpConfig(this.env),now=Date.now();
+    const due=this.rows("SELECT * FROM mp_orders WHERE next_check>0 AND next_check<=? ORDER BY next_check LIMIT 10",now);
+    for(const m of due){
+      if(!cfg||cfg.mode!==m.mode){this.run("UPDATE mp_orders SET next_check=0,review=1,provider_detail='configuracion_no_disponible' WHERE appointment=?",m.appointment);continue}
+      if(m.order_id)await this.reconcileMP(m.order_id,cfg,m);
+      else this.run("UPDATE mp_orders SET next_check=0 WHERE appointment=?",m.appointment);
+      const fresh=this.mpInfo(m.appointment);
+      if(fresh.next_check&&fresh.next_check<=now)this.run("UPDATE mp_orders SET next_check=? WHERE appointment=?",now+60000,m.appointment);
+    }
+    await this.scheduleMP();
+  }
+  async reconcileMP(id,cfg,known=null){
+    if(!mpModeId(id,cfg.mode))return {ignored:true};
+    const result=await mpFetch(cfg,"/v1/orders/"+encodeURIComponent(id));
+    if(!result.ok){if(known){let n=Date.now()-known.created<3600000?Date.now()+180000:0;this.run("UPDATE mp_orders SET last_checked=?,next_check=?,review=CASE WHEN ?=0 THEN 1 ELSE review END WHERE appointment=?",Date.now(),n,n,known.appointment)}return {retry:result.status!==404||!!known}}
+    const order=result.value,reference=String(order?.external_reference||"");
+    if(!reference.startsWith("santino_")||!uuid(reference.slice(8)))return {ignored:true};
+    const m=this.mpInfo(reference.slice(8)),t=this.row("SELECT * FROM appointments WHERE id=?",reference.slice(8));
+    if(!m||!t||m.mode!==cfg.mode)return {ignored:true};
+    if(!verifiedOrder(order,m,t)){
+      this.run("UPDATE mp_orders SET state='review',review=1,checkout_url=NULL,provider_detail='importe_o_identidad_no_coincide',last_checked=?,next_check=0 WHERE appointment=?",Date.now(),m.appointment);this.broadcast();return {checked:true}
+    }
+    const stamp=Date.parse(order.last_updated_date||order.created_date||"")||Date.now();
+    const status=String(order.status||""),detail=String(order.status_detail||"");
+    let changed=false;
+    this.ctx.storage.transactionSync(()=>{
+      const current=this.mpInfo(t.id),appt=this.row("SELECT * FROM appointments WHERE id=?",t.id);
+      if(!current||!appt||current.provider_updated>stamp)return;
+      if(["refunded","charged_back"].includes(current.state)&&providerPaid(order,current))return;
+      // Ignore stale pending/created notifications after a terminal payment or refund.
+      if(["paid","test_paid","refunded","charged_back","review"].includes(current.state)&&["created","processing","action_required"].includes(status))return;
+      let state=current.state,review=current.review,captured=current.captured,next=0;
+      if(providerPaid(order,current)){
+        if(current.mode==="test"){state="test_paid";captured=0;this.run("UPDATE appointments SET status='cancelled',expires=0,version=version+1 WHERE id=? AND status='pending'",t.id)}
+        else if(current.state==="paid"&&["booked","done","absent"].includes(appt.status)){state="paid";captured=current.amount}
+        else if(appt.status==="pending"&&appt.expires>Date.now()){
+          state="paid";captured=current.amount;review=0;this.run("UPDATE appointments SET status='booked',paid=?,expires=0,version=version+1 WHERE id=? AND status='pending'",current.amount,t.id)
+        }else{state="review";captured=current.amount;review=1}
+      }else if(status==="refunded"||status==="charged_back"){
+        state=status;captured=0;review=1;if(current.mode==="live")this.run("UPDATE appointments SET paid=0,version=version+1 WHERE id=? AND paid>0",t.id);
+        this.run("UPDATE appointments SET status='cancelled',expires=0,version=version+1 WHERE id=? AND status='pending'",t.id)
+      }else if(status==="processed"||detail==="partially_refunded"){
+        state="review";review=1; // unusual or mismatched amount: do not create a verified payment
+      }else if(["failed","canceled","expired"].includes(status)){
+        if(current.state==="paid"){state="review";review=1}
+        else{state=status==="canceled"?"cancelled":status;this.run("UPDATE appointments SET status='cancelled',expires=0,version=version+1 WHERE id=? AND status='pending'",t.id)}
+      }else if(["created","processing","action_required"].includes(status)){
+        state=status==="created"?"checkout":"processing";
+        if(Date.now()-current.created<3600000)next=Date.now()+120000;else review=1;
+      }else{state="review";review=1}
+      const safeStatus=/^[a-z_]{1,40}$/.test(status)?status:"unknown",safeDetail=/^[a-z_]{1,60}$/.test(detail)?detail:"unknown";
+      changed=state!==current.state||captured!==current.captured||review!==current.review;
+      this.run("UPDATE mp_orders SET order_id=?,state=?,captured=?,review=?,provider_status=?,provider_detail=?,provider_updated=?,last_checked=?,next_check=? WHERE appointment=?",order.id,state,captured,review,safeStatus,safeDetail,stamp,Date.now(),next,t.id);
+      if(changed)this.run("UPDATE appointments SET version=version+1 WHERE id=?",t.id);
+    });
+    if(changed)this.broadcast();
+    return {checked:true};
+  }
+  async webhookMP(req){
+    const cfg=mpConfig(this.env);if(!cfg)return error("Pagos deshabilitados.",503);
+    const id=await validWebhook(req,cfg.secret);if(!id)return error("Firma inválida.",401);
+    let body;try{const raw=await req.text();if(raw.length>20000)return error("Notificación grande.",413);body=JSON.parse(raw)}catch{return error("Notificación inválida.")}
+    if(body?.type!=="order"||String(body?.data?.id||"").toUpperCase()!==id.toUpperCase())return error("Notificación inválida.");
+    const known=this.row("SELECT * FROM mp_orders WHERE order_id=?",id);
+    const r=await this.reconcileMP(id,cfg,known);await this.scheduleMP();
+    return r.retry?error("No se pudo verificar la order todavía.",503):json({ok:true});
+  }
+  async statusMP(req,p){
+    if(typeof p.lookup!=="string"||!/^([a-f0-9]{64})$/.test(p.lookup))return error("Referencia inválida.");
+    if(!await this.permit(req,"mp-status",18,60000))return error("Esperá antes de consultar nuevamente.",429);
+    const m=this.row("SELECT * FROM mp_orders WHERE lookup=?",p.lookup);
+    if(!m)return error("No hay una solicitud de pago con esa referencia.",404);
+    const cfg=mpConfig(this.env);
+    if(cfg&&cfg.mode===m.mode&&m.order_id&&Date.now()-m.last_checked>5000&&!["test_paid","refunded","charged_back","failed","cancelled","expired"].includes(m.state)){
+      this.run("UPDATE mp_orders SET last_checked=? WHERE appointment=?",Date.now(),m.appointment);
+      await this.reconcileMP(m.order_id,cfg,m);await this.scheduleMP();
+    }
+    return json(this.mpView(this.mpInfo(m.appointment),this.row("SELECT * FROM appointments WHERE id=?",m.appointment),true));
+  }
+  mpFields(t,who){
+    const m=this.mpInfo(t.id);
+    if(!m)return {};
+    return {mp_state:m.state,mp_mode:m.mode,mp_amount:m.captured,mp_review:!!m.review,mp_order:who.role==="owner"?m.order_id||null:undefined};
   }
   // Fixed, read-only, authorized aggregates; model output is never interpreted as a command.
   aiMetrics(turns){
@@ -294,10 +435,13 @@ export class NuevaAgenda {
       if(!allowedRoute(site,path,req.method))return error("Esta función no pertenece a este sitio.",403);
       if(!validSecret(this.env.OWNER_PASSWORD))return error("La agenda está bloqueada.",503);
       if(this.expire())this.broadcast();
-      if(path==="/api/public"&&req.method==="GET")return json({services,barbers:this.publicStaff(),today:today(),maxDate:addDays(today(),60)});
+      if(path==="/api/mp/webhook"&&site==="owner")return await this.webhookMP(req);
+      if(path==="/api/public"&&req.method==="GET")return json({services,barbers:this.publicStaff(),today:today(),maxDate:addDays(today(),60),payments:this.mpFeatures()});
       if(path==="/api/slots"&&req.method==="GET")return json({slots:this.slots(u.searchParams.get("barber"),u.searchParams.get("service"),u.searchParams.get("day"))});
       let p={};if(req.method==="POST"){const raw=await req.text();if(raw.length>20000)return error("Solicitud demasiado grande.",413);try{p=JSON.parse(raw)}catch{return error("Datos incorrectos.")}if(!p||typeof p!=="object"||Array.isArray(p))return error("Datos incorrectos.")}
       if(path==="/api/login"&&req.method==="POST"){if(p.role!==site)return error("Este acceso pertenece a otro sitio.",403);return await this.signIn(req,p)}
+      if(path==="/api/mp/start"&&site==="client")return await this.startMP(req,p);
+      if(path==="/api/mp/status"&&site==="client")return await this.statusMP(req,p);
       if(path==="/api/request"&&req.method==="POST"){if(!await this.permit(req,"client",8,900000))return error("Demasiadas solicitudes. Esperá unos minutos.",429);return this.create(p,null)}
       const authenticated=site==="client"?null:await this.session(req);
       const who=authenticated?.role===site?authenticated:null;
@@ -313,6 +457,12 @@ export class NuevaAgenda {
         let pair=new WebSocketPair();this.ctx.acceptWebSocket(pair[1],[who?who.role:"guest"]);return new Response(null,{status:101,webSocket:pair[0]})
       }
       if(!who)return error("Iniciá sesión.",401);
+      if(path==="/api/mp/check"&&who.role==="owner"){
+        if(!uuid(p.id)||!await this.permit(req,"mp-owner-check",15,60000))return error("Referencia inválida o demasiadas consultas.",429);
+        const m=this.mpInfo(p.id),cfg=mpConfig(this.env);
+        if(!m?.order_id||!cfg||cfg.mode!==m.mode)return error("No hay una order verificable en el entorno actual.",409);
+        const r=await this.reconcileMP(m.order_id,cfg,m);await this.scheduleMP();return r.retry?error("Mercado Pago no respondió. Probá más tarde.",503):json({ok:true});
+      }
       if(path==="/api/logout"&&req.method==="POST"){let c=readCookie(req);if(c)this.run("DELETE FROM sessions WHERE token=?",await hash(c));return json({ok:true},200,{"Set-Cookie":authCookie("",0)})}
       if(path==="/api/dashboard"&&req.method==="GET"){
         const from=u.searchParams.get("from")||today(),to=u.searchParams.get("to")||from;
@@ -323,8 +473,9 @@ export class NuevaAgenda {
         const shiftsToday=who.role==="owner"?this.rows("SELECT * FROM attendance WHERE day IN (?,?) OR (started>0 AND ended=0)",today(),addDays(today(),-1)):this.rows("SELECT * FROM attendance WHERE (day IN (?,?) OR (started>0 AND ended=0)) AND barber=?",today(),addDays(today(),-1),who.id);
         const currentTurns=who.role==="owner"?this.rows("SELECT * FROM appointments WHERE day=? ORDER BY start",today()):this.rows("SELECT * FROM appointments WHERE day=? AND barber=? ORDER BY start",today(),who.id);
         // The client only receives explicitly authorized records. Never expose the internal retry key.
-        const clean=({request_key,...t})=>t;
-        return json({session:who,barbers:bars,services,turns:turns.map(clean),attendance,shiftsToday,currentTurns:currentTurns.map(clean),from,to,today:today(),updated:Date.now(),minute:minuteNow()});
+        const clean=({request_key,...t})=>({...t,...this.mpFields(t,who)});
+        const mpAlerts=who.role==="owner"?this.rows("SELECT m.appointment AS id,m.state,m.mode,m.amount,m.captured,m.order_id,m.provider_detail,t.day,t.start,t.service_name FROM mp_orders m JOIN appointments t ON t.id=m.appointment WHERE m.review=1 OR (t.status='expired' AND m.state IN ('creating','checkout','processing')) ORDER BY m.created DESC LIMIT 30"):[];
+        return json({session:who,barbers:bars,services,turns:turns.map(clean),attendance,shiftsToday,currentTurns:currentTurns.map(clean),mpAlerts,from,to,today:today(),updated:Date.now(),minute:minuteNow()});
       }
       if(path==="/api/book"&&req.method==="POST")return this.create(p,who);
       if(path==="/api/staff"&&req.method==="POST"){
@@ -383,6 +534,12 @@ export class NuevaAgenda {
         let t=this.row("SELECT * FROM appointments WHERE id=?",p.id);
         if(!t||(who.role==="staff"&&t.barber!==who.id))return error("Turno no disponible.",403);
         if(!int(p.version,1,1e9)||t.version!==p.version)return error("El turno cambió. Actualizá.",409);
+        const mp=this.mpInfo(t.id);
+        if(mp&&p.action==="state"){
+          if(t.status==="pending"&&["creating","checkout","processing","review"].includes(mp.state))return error("Esta reserva espera Mercado Pago. Verificá el pago antes de cambiar el estado.",409);
+          if(p.status==="cancelled"&&["paid","review","processing","checkout","creating"].includes(mp.state))return error("Este turno tiene un pago o intento online. Revisá o reembolsá en Mercado Pago antes de cancelarlo.",409);
+        }
+        if(p.action==="paid"&&mp&&["paid","review","processing","checkout","creating","refunded","charged_back"].includes(mp.state))return error("El cobro online se verifica desde Mercado Pago; no se edita manualmente.",409);
         if(p.action==="paid"){
           if(who.role!=="owner"||t.status!=="done"||!int(p.paid,0,t.price))return error("Solo el dueño puede registrar el cobro de un trabajo realizado.",403);
           this.run("UPDATE appointments SET paid=?,version=version+1 WHERE id=? AND version=?",p.paid,t.id,t.version);
