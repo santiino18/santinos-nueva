@@ -59,6 +59,15 @@ const phone=v=>typeof v==="string"&&/^[+()\d .-]{7,28}$/.test(v)&&/^\d{7,15}$/.t
 const int=(v,min,max)=>Number.isInteger(v)&&v>=min&&v<=max;
 const weekday=d=>new Date(d+"T12:00Z").getUTCDay();
 const catalog=id=>services.find(s=>s.id===id);
+const allServiceIds=services.map(s=>s.id);
+const offers=(b,id)=>!!b&&(b.service_ids==null||b.service_ids.split(",").includes(id));
+const templates=[
+ ["Barbero 1","Clásicos y barba","corte,combo,barba,taper",600,1140,570,1110],
+ ["Barbero 2","Degradés y diseños","corte,taper,crop,buzz,barba,combo",630,1140,600,1110],
+ ["Barbero 3","Cortes de tendencia","corte,taper,mullet,crop,buzz",660,1140,600,1080],
+ ["Barbero 4","Color y mechas","corte,mechas,mullet,crop",600,1080,570,1050],
+ ["Barbero 5","Corte y barba integral","corte,combo,barba,taper,crop,buzz",600,1140,570,1110]
+];
 const uuid=v=>typeof v==="string"&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
 async function derive(pass,salt){let key=await crypto.subtle.importKey("raw",enc.encode(pass),"PBKDF2",false,["deriveBits"]);return salt+":"+hex(await crypto.subtle.deriveBits({name:"PBKDF2",hash:"SHA-256",salt:enc.encode(salt),iterations:600000},key,256))}
 async function proof(secret,raw){const key=await crypto.subtle.importKey("raw",enc.encode(secret),{name:"HMAC",hash:"SHA-256"},false,["sign"]);return hex(await crypto.subtle.sign("HMAC",key,enc.encode("santino-nueva:"+raw)))}
@@ -77,7 +86,11 @@ export class NuevaAgenda {
     this.sql.exec("CREATE TABLE IF NOT EXISTS ai_daily(k TEXT PRIMARY KEY, hits INTEGER NOT NULL, day TEXT NOT NULL)");
     // Additive schema changes; existing agenda and identities survive an update.
     if(!this.rows("PRAGMA table_info(staff)").some(c=>c.name==="version"))this.sql.exec("ALTER TABLE staff ADD COLUMN version INTEGER NOT NULL DEFAULT 1");
+    const staffColumns=this.rows("PRAGMA table_info(staff)");
+    if(!staffColumns.some(c=>c.name==="service_ids"))this.sql.exec("ALTER TABLE staff ADD COLUMN service_ids TEXT");
+    if(!staffColumns.some(c=>c.name==="specialty"))this.sql.exec("ALTER TABLE staff ADD COLUMN specialty TEXT NOT NULL DEFAULT ''");
     const columns=this.rows("PRAGMA table_info(appointments)");
+    if(!columns.some(c=>c.name==="request_choice"))this.sql.exec("ALTER TABLE appointments ADD COLUMN request_choice TEXT");
     if(!columns.some(c=>c.name==="request_key"))this.sql.exec("ALTER TABLE appointments ADD COLUMN request_key TEXT");
     this.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS appointment_request_key ON appointments(request_key) WHERE request_key IS NOT NULL");
     this.sql.exec("CREATE TABLE IF NOT EXISTS attendance(barber TEXT NOT NULL,day TEXT NOT NULL,started INTEGER NOT NULL DEFAULT 0,ended INTEGER NOT NULL DEFAULT 0,absent INTEGER NOT NULL DEFAULT 0,reason TEXT NOT NULL DEFAULT '',PRIMARY KEY(barber,day))");
@@ -89,7 +102,7 @@ export class NuevaAgenda {
   rows(q,...a){return this.sql.exec(q,...a).toArray()}
   row(q,...a){return this.rows(q,...a)[0]||null}
   run(q,...a){return this.sql.exec(q,...a).rowsWritten}
-  publicStaff(){return this.rows("SELECT id,name,days,opening,closing,sat_opening,saturday FROM staff WHERE active=1 ORDER BY name")}
+  publicStaff(){return this.rows("SELECT id,name,days,opening,closing,sat_opening,saturday,service_ids,specialty FROM staff WHERE active=1 ORDER BY name")}
   staffInfo(id){return typeof id==="string"&&id.length<=80?this.row("SELECT * FROM staff WHERE id=?",id):null}
   async session(req){
     const raw=readCookie(req);if(!raw)return null;
@@ -120,7 +133,7 @@ export class NuevaAgenda {
   expire(){return this.run("UPDATE appointments SET status='expired',version=version+1 WHERE status='pending' AND expires>0 AND expires<=?",Date.now())}
   slots(barber,service,day){
     let b=this.staffInfo(barber),s=catalog(service);
-    if(!b?.active||!s||!dateOK(day)||day<today()||day>addDays(today(),60)||!b.days.split(",").map(Number).includes(weekday(day)))return [];
+    if(!b?.active||!s||!offers(b,service)||!dateOK(day)||day<today()||day>addDays(today(),60)||!b.days.split(",").map(Number).includes(weekday(day)))return [];
     if(this.row("SELECT 1 FROM attendance WHERE barber=? AND day=? AND absent>0",barber,day))return [];
     const end=weekday(day)===6?b.saturday:b.closing;
     const occupied=this.rows("SELECT start,duration FROM appointments WHERE barber=? AND day=? AND status IN ('pending','booked','done','absent')",barber,day);
@@ -131,28 +144,47 @@ export class NuevaAgenda {
     }
     return result;
   }
+  available(barber,service,day){
+    if(barber!=="any")return {slots:this.slots(barber,service,day)};
+    const counts={};
+    for(const b of this.publicStaff())for(const m of this.slots(b.id,service,day))counts[m]=(counts[m]||0)+1;
+    return {slots:Object.keys(counts).map(Number).sort((a,b)=>a-b),counts};
+  }
+  pickAvailable(service,day,start){
+    // Balance the booked minutes relative to each eligible barber's scheduled day; random tie break.
+    const eligible=this.publicStaff().filter(b=>this.slots(b.id,service,day).includes(start));
+    const weighted=eligible.map(b=>{
+      const mins=this.row("SELECT COALESCE(SUM(duration),0) AS n FROM appointments WHERE barber=? AND day=? AND status IN ('pending','booked','done','absent')",b.id,day).n;
+      const span=weekday(day)===6?b.saturday-b.sat_opening:b.closing-b.opening;
+      return {id:b.id,load:mins/Math.max(1,span),tie:crypto.getRandomValues(new Uint32Array(1))[0]};
+    }).sort((a,b)=>a.load-b.load||a.tie-b.tie);
+    return weighted.length?this.staffInfo(weighted[0].id):null;
+  }
   broadcast(group){
     for(const peer of group?this.ctx.getWebSockets(group):this.ctx.getWebSockets())try{peer.send("refresh")}catch{}
   }
   bookingReply(t,b,status=201){return json({ok:true,reference:t.id,status:t.status,expires:t.expires,service:t.service_name,price:t.price,min:t.duration,barber:b.name,day:t.day,start:t.start},status)}
   create(p,who,payment=null){
-    const b=this.staffInfo(p.barber),s=catalog(p.service),client=txt(p.customer,70),tel=phone(p.phone);
-    if(!b?.active||!s||!client||!tel||!dateOK(p.day)||!int(p.start,0,1439))return error("Revisá cliente, teléfono, servicio y horario.");
-    if(who?.role==="staff"&&who.id!==b.id)return error("Acceso restringido.",403);
+    const automatic=p.barber==="any"&&!who,choice=p.barber,s=catalog(p.service),client=txt(p.customer,70),tel=phone(p.phone);
+    let b=automatic?null:this.staffInfo(choice);
+    if((!automatic&&!b)||!s||!client||!tel||!dateOK(p.day)||!int(p.start,0,1439))return error("Revisá cliente, teléfono, servicio y horario.");
+    if(who?.role==="staff"&&who.id!==b?.id)return error("Acceso restringido.",403);
     if(p.request_id!==undefined&&!uuid(p.request_id))return error("Referencia de solicitud inválida.");
     const key=p.request_id?((payment?"client-mp":who?.role||"client")+":"+p.request_id):null;
     const previous=key?this.row("SELECT * FROM appointments WHERE request_key=?",key):null;
     if(previous){
-      if(previous.barber!==b.id||previous.service!==s.id||previous.day!==p.day||previous.start!==p.start||previous.customer!==client||previous.phone!==tel)return error("Los datos cambiaron. Iniciá una nueva solicitud.",409);
+      if((previous.request_choice||previous.barber)!==choice||previous.service!==s.id||previous.day!==p.day||previous.start!==p.start||previous.customer!==client||previous.phone!==tel)return error("Los datos cambiaron. Iniciá una nueva solicitud.",409);
       if(["expired","cancelled","absent"].includes(previous.status))return error("La solicitud anterior ya no está activa. Elegí un horario nuevo.",409);
-      return this.bookingReply(previous,b,200);
+      return this.bookingReply(previous,this.staffInfo(previous.barber),200);
     }
     if(payment&&p.day===today()&&p.start<minuteNow()+30)return error("Para pagar online elegí un turno con al menos 30 minutos de anticipación. También podés consultar por WhatsApp.",409);
     const id=crypto.randomUUID(),status=who?"booked":"pending",expires=who?0:Date.now()+(payment?25:20)*60000;
     const inserted=this.ctx.storage.transactionSync(()=>{
       this.expire();
-      if(!this.slots(b.id,s.id,p.day).includes(p.start))return false;
-      const added=this.run("INSERT INTO appointments(id,barber,service,service_name,price,duration,day,start,customer,phone,status,expires,created,commission,request_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",id,b.id,s.id,s.name,s.price,s.min,p.day,p.start,client,tel,status,expires,Date.now(),b.commission,key)>0;
+      if(automatic)b=this.pickAvailable(s.id,p.day,p.start);
+      else b=this.staffInfo(choice);
+      if(!b?.active||!this.slots(b.id,s.id,p.day).includes(p.start))return false;
+      const added=this.run("INSERT INTO appointments(id,barber,service,service_name,price,duration,day,start,customer,phone,status,expires,created,commission,request_key,request_choice) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",id,b.id,s.id,s.name,s.price,s.min,p.day,p.start,client,tel,status,expires,Date.now(),b.commission,key,choice)>0;
       if(added&&payment)this.run("INSERT INTO mp_orders(appointment,lookup,email_hash,mode,origin,amount,created) VALUES(?,?,?,?,?,?,?)",id,token(),payment.emailHash,payment.mode,payment.origin,s.price,Date.now());
       return added
     });
@@ -164,7 +196,7 @@ export class NuevaAgenda {
   mpView(m,t,showLink=false){
     // No name, phone, email, order token or private appointment data in this public reply.
     let state=m.state;if((state==="checkout"||state==="creating"||state==="processing")&&t.status==="expired")state="expired";
-    return {ok:true,payment:state,mode:m.mode,amount:m.amount,service:t.service_name,day:t.day,start:t.start,reference:t.id,expires:t.expires,booking:t.status,lookup:m.lookup,checkout:showLink&&state==="checkout"&&t.expires>Date.now()?checkoutURL(m.checkout_url):null,review:!!m.review};
+    return {ok:true,payment:state,mode:m.mode,amount:m.amount,service:t.service_name,barber:this.staffInfo(t.barber)?.name||"Barbero asignado",day:t.day,start:t.start,reference:t.id,expires:t.expires,booking:t.status,lookup:m.lookup,checkout:showLink&&state==="checkout"&&t.expires>Date.now()?checkoutURL(m.checkout_url):null,review:!!m.review};
   }
   async startMP(req,p){
     const cfg=mpConfig(this.env);
@@ -437,7 +469,7 @@ export class NuevaAgenda {
       if(this.expire())this.broadcast();
       if(path==="/api/mp/webhook"&&site==="owner")return await this.webhookMP(req);
       if(path==="/api/public"&&req.method==="GET")return json({services,barbers:this.publicStaff(),today:today(),maxDate:addDays(today(),60),payments:this.mpFeatures()});
-      if(path==="/api/slots"&&req.method==="GET")return json({slots:this.slots(u.searchParams.get("barber"),u.searchParams.get("service"),u.searchParams.get("day"))});
+      if(path==="/api/slots"&&req.method==="GET")return json(this.available(u.searchParams.get("barber"),u.searchParams.get("service"),u.searchParams.get("day")));
       let p={};if(req.method==="POST"){const raw=await req.text();if(raw.length>20000)return error("Solicitud demasiado grande.",413);try{p=JSON.parse(raw)}catch{return error("Datos incorrectos.")}if(!p||typeof p!=="object"||Array.isArray(p))return error("Datos incorrectos.")}
       if(path==="/api/login"&&req.method==="POST"){if(p.role!==site)return error("Este acceso pertenece a otro sitio.",403);return await this.signIn(req,p)}
       if(path==="/api/mp/start"&&site==="client")return await this.startMP(req,p);
@@ -467,32 +499,45 @@ export class NuevaAgenda {
       if(path==="/api/dashboard"&&req.method==="GET"){
         const from=u.searchParams.get("from")||today(),to=u.searchParams.get("to")||from;
         if(!dateOK(from)||!dateOK(to)||from>to||to>addDays(from,62))return error("Elegí un período de hasta 63 días.");
-        let bars=who.role==="owner"?this.rows("SELECT id,name,active,commission,days,opening,closing,sat_opening,saturday,version FROM staff ORDER BY name"):this.rows("SELECT id,name,active,commission,days,opening,closing,sat_opening,saturday,version FROM staff WHERE id=?",who.id);
+        let bars=who.role==="owner"?this.rows("SELECT id,name,active,commission,days,opening,closing,sat_opening,saturday,version,service_ids,specialty,(verifier IS NOT NULL) AS has_password FROM staff ORDER BY name"):this.rows("SELECT id,name,active,commission,days,opening,closing,sat_opening,saturday,version,service_ids,specialty,(verifier IS NOT NULL) AS has_password FROM staff WHERE id=?",who.id);
         let turns=who.role==="owner"?this.rows("SELECT * FROM appointments WHERE day BETWEEN ? AND ? ORDER BY day,start",from,to):this.rows("SELECT * FROM appointments WHERE day BETWEEN ? AND ? AND barber=? ORDER BY day,start",from,to,who.id);
         const attendance=who.role==="owner"?this.rows("SELECT * FROM attendance WHERE day BETWEEN ? AND ? ORDER BY day,barber",from,to):this.rows("SELECT * FROM attendance WHERE day BETWEEN ? AND ? AND barber=? ORDER BY day",from,to,who.id);
         const shiftsToday=who.role==="owner"?this.rows("SELECT * FROM attendance WHERE day IN (?,?) OR (started>0 AND ended=0)",today(),addDays(today(),-1)):this.rows("SELECT * FROM attendance WHERE (day IN (?,?) OR (started>0 AND ended=0)) AND barber=?",today(),addDays(today(),-1),who.id);
         const currentTurns=who.role==="owner"?this.rows("SELECT * FROM appointments WHERE day=? ORDER BY start",today()):this.rows("SELECT * FROM appointments WHERE day=? AND barber=? ORDER BY start",today(),who.id);
         // The client only receives explicitly authorized records. Never expose the internal retry key.
-        const clean=({request_key,...t})=>({...t,...this.mpFields(t,who)});
+        const clean=({request_key,request_choice,...t})=>({...t,...this.mpFields(t,who)});
         const mpAlerts=who.role==="owner"?this.rows("SELECT m.appointment AS id,m.state,m.mode,m.amount,m.captured,m.order_id,m.provider_detail,t.day,t.start,t.service_name FROM mp_orders m JOIN appointments t ON t.id=m.appointment WHERE m.review=1 OR (t.status='expired' AND m.state IN ('creating','checkout','processing')) ORDER BY m.created DESC LIMIT 30"):[];
         return json({session:who,barbers:bars,services,turns:turns.map(clean),attendance,shiftsToday,currentTurns:currentTurns.map(clean),mpAlerts,from,to,today:today(),updated:Date.now(),minute:minuteNow()});
       }
       if(path==="/api/book"&&req.method==="POST")return this.create(p,who);
       if(path==="/api/staff"&&req.method==="POST"){
         if(who.role!=="owner")return error("Solo el dueño.",403);
+        if(p.action==="templates"){
+          const count=this.ctx.storage.transactionSync(()=>{
+            let added=0;for(let i=0;i<templates.length;i++){
+              const [name,specialty,ids,opening,closing,satOpening,saturday]=templates[i];
+              const id="santino-template-"+(i+1);
+              added+=this.run("INSERT OR IGNORE INTO staff(id,name,active,verifier,commission,days,opening,closing,sat_opening,saturday,service_ids,specialty) VALUES(?,?,0,NULL,50,'2,3,4,5,6',?,?,?,?,?,?)",id,name,opening,closing,satOpening,saturday,ids,specialty);
+            }return added
+          });this.broadcast();return json({ok:true,count});
+        }
         const name=txt(p.name,45),commission=p.commission,days=p.days,opening=p.opening,closing=p.closing,satOpening=p.sat_opening,saturday=p.saturday;
         if(!name||!int(commission,0,100)||!Array.isArray(days)||!days.length||days.some(d=>!int(d,2,6))||!int(opening,0,1438)||!int(closing,opening+1,1140)||!int(satOpening,570,1109)||!int(saturday,satOpening+1,1110)||opening<600)return error("Revisá nombre, comisión y horario (martes a viernes desde 10:00, sábado desde 09:30).");
         const existing=p.id?this.staffInfo(p.id):null;if(p.id&&!existing)return error("Ficha no encontrada.",404);
         if(existing&&(!int(p.version,1,1e9)||p.version!==existing.version))return error("La ficha cambió. Volvé a abrirla.",409);
-        if(!existing&&!validSecret(p.password)||p.password&&!validSecret(p.password))return error("La clave debe tener entre 12 y 128 caracteres.");
+        const serviceIds=p.service_ids===undefined?(existing?.service_ids?.split(",")||allServiceIds):p.service_ids;
+        const specialty=p.specialty===undefined?(existing?.specialty||""):typeof p.specialty==="string"?p.specialty.trim():null;
+        if(!Array.isArray(serviceIds)||!serviceIds.length||serviceIds.length>allServiceIds.length||serviceIds.some(id=>!catalog(id))||specialty===null||specialty.length>70)return error("Elegí al menos un servicio válido y una especialidad breve.");
+        const chosen=[...new Set(serviceIds)].join(",");
+        if((!existing||p.active!==false&&!existing.verifier)&&!validSecret(p.password)||p.password&&!validSecret(p.password))return error("La clave debe tener entre 12 y 128 caracteres.");
         if(p.password&&equal(await hash(p.password),await hash(this.env.OWNER_PASSWORD)))return error("Usá otra contraseña para el barbero.");
         const verifier=p.password?await derive(p.password,token().slice(0,48)):existing.verifier,id=existing?.id||crypto.randomUUID(),active=p.active===false?0:1;
         if(existing&&this.staffInfo(id)?.version!==existing.version)return error("La ficha cambió mientras se procesaba. Volvé a abrirla.",409);
-        const conflicts=this.rows("SELECT day,start,duration FROM appointments WHERE barber=? AND day>=? AND status IN ('pending','booked')",id,today()).some(t=>!active||!days.includes(weekday(t.day))||t.start<(weekday(t.day)===6?satOpening:opening)||t.start+t.duration>(weekday(t.day)===6?saturday:closing));
-        if(conflicts)return error("Hay turnos pendientes o confirmados fuera de ese horario. Resolvelos primero.",409);
+        const conflicts=this.rows("SELECT day,start,duration,service FROM appointments WHERE barber=? AND day>=? AND status IN ('pending','booked')",id,today()).some(t=>!active||!serviceIds.includes(t.service)||!days.includes(weekday(t.day))||t.start<(weekday(t.day)===6?satOpening:opening)||t.start+t.duration>(weekday(t.day)===6?saturday:closing));
+        if(conflicts)return error("Hay turnos pendientes o confirmados incompatibles con los horarios o servicios. Resolvelos primero.",409);
         if(existing){
-          if(!this.run("UPDATE staff SET name=?,active=?,verifier=?,commission=?,days=?,opening=?,closing=?,sat_opening=?,saturday=?,version=version+1 WHERE id=? AND version=?",name,active,verifier,commission,[...new Set(days)].join(","),opening,closing,satOpening,saturday,id,p.version))return error("La ficha cambió. Actualizá.",409);
-        }else this.run("INSERT INTO staff(id,name,active,verifier,commission,days,opening,closing,sat_opening,saturday) VALUES(?,?,?,?,?,?,?,?,?,?)",id,name,active,verifier,commission,[...new Set(days)].join(","),opening,closing,satOpening,saturday);
+          if(!this.run("UPDATE staff SET name=?,active=?,verifier=?,commission=?,days=?,opening=?,closing=?,sat_opening=?,saturday=?,service_ids=?,specialty=?,version=version+1 WHERE id=? AND version=?",name,active,verifier,commission,[...new Set(days)].join(","),opening,closing,satOpening,saturday,chosen,specialty,id,p.version))return error("La ficha cambió. Actualizá.",409);
+        }else this.run("INSERT INTO staff(id,name,active,verifier,commission,days,opening,closing,sat_opening,saturday,service_ids,specialty) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",id,name,active,verifier,commission,[...new Set(days)].join(","),opening,closing,satOpening,saturday,chosen,specialty);
         if(p.password||!active)this.run("DELETE FROM sessions WHERE staff=?",id);
         this.broadcast();return json({ok:true,id});
       }
