@@ -1,6 +1,6 @@
 {
   "name": "santinos-nueva",
-  "main": "worker-horarios.js",
+  "main": "worker-acceso.js",
   "compatibility_date": "2026-12-20",
   "workers_dev": true,
   "preview_urls": false,
