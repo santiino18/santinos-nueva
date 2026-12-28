@@ -1,6 +1,6 @@
 {
   "name": "santinos-nueva",
-  "main": "worker.js",
+  "main": "worker-fotos.js",
   "compatibility_date": "2026-12-20",
   "workers_dev": true,
   "preview_urls": false,
