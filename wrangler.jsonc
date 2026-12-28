@@ -1,0 +1,40 @@
+{
+  "name": "santinos-nueva",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-20",
+  "workers_dev": true,
+  "preview_urls": false,
+  "rules": [
+    {
+      "type": "Text",
+      "globs": [
+        "**/*.html"
+      ],
+      "fallthrough": true
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "AGENDA",
+        "class_name": "NuevaAgenda"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "NuevaAgenda"
+      ]
+    }
+  ],
+  "secrets": {
+    "required": [
+      "OWNER_PASSWORD"
+    ]
+  },
+  "ai": {
+    "binding": "AI"
+  }
+}
