@@ -1,3 +1,4 @@
+import {closureReason,closuresBetween} from "./closures.js";
 import ownerHTML from "./dueno-horarios.html";
 import ownerReviewsHTML from "./owner-reviews.html";
 import {eligibleReviewAppointment,reviewRequest} from "./reviews.js";
@@ -110,7 +111,9 @@ async function proof(secret,raw){const key=await crypto.subtle.importKey("raw",e
 const ownerPage=ownerHTML.replace(
     'if(isOwner&&t.status==="done")return locked||paid||["refunded","charged_back"].includes(t.mp_state)?check:action(t.paid?"Editar cobro":"Registrar cobro",t.id,"paid",t.version,"shine");',
     'if(isOwner&&t.status==="done")return (locked||paid||["refunded","charged_back"].includes(t.mp_state)?check:action(t.paid?"Editar cobro":"Registrar cobro",t.id,"paid",t.version,"shine"))+(t.mp_mode!=="test"?\'<button type="button" class="btn small" data-review-link="\'+E(t.id)+\'">Enlace de opinión</button>\':"");'
-  ).replace('</section><footer class="barfooter">',ownerReviewsHTML+'</section><footer class="barfooter">');
+  ).replace('</section><footer class="barfooter">',ownerReviewsHTML+'</section><footer class="barfooter">')
+  .replace('async function loadSlots(){bookServices();','async function loadSlots(){note("book-error","");bookServices();')
+  .replace('a.slots.length?"Elegí horario":"Sin disponibilidad")','a.slots.length?"Elegí horario":a.closure?"Fecha cerrada":"Sin disponibilidad");note("book-error",a.closure?"Cerrado: "+a.closure:"")');
 export default {fetch(req,env){
   if(!validSecret(env.OWNER_PASSWORD))return error("El dueño todavía no habilitó la agenda.",503);
   return serve(req,env,"owner",ownerPage);
@@ -191,6 +194,7 @@ export class NuevaAgenda {
   slots(barber,service,day){
     let b=this.staffInfo(barber),s=catalog(service);
     if(!b?.active||!s||!offers(b,service)||!dateOK(day)||day<today()||day>addDays(today(),60)||!b.days.split(",").map(Number).includes(weekday(day)))return [];
+    if(closureReason(day))return [];
     if(this.row("SELECT 1 FROM attendance WHERE barber=? AND day=? AND absent>0",barber,day))return [];
     const end=weekday(day)===6?b.saturday:b.closing;
     const occupied=this.rows(`SELECT start,duration FROM appointments WHERE barber=? AND day=? AND status IN ('pending','booked','done','absent') AND ${LIVE_APPT}`,barber,day);
@@ -202,6 +206,8 @@ export class NuevaAgenda {
     return result;
   }
   available(barber,service,day){
+    const closure=dateOK(day)&&day>=today()&&day<=addDays(today(),60)?closureReason(day):"";
+    if(closure)return {slots:[],...(barber==="any"?{counts:{}}:{}),closure};
     if(barber!=="any")return {slots:this.slots(barber,service,day)};
     const counts={};
     for(const b of this.publicStaff())for(const m of this.slots(b.id,service,day))counts[m]=(counts[m]||0)+1;
@@ -252,6 +258,8 @@ export class NuevaAgenda {
       if(["expired","cancelled","absent"].includes(previous.status))return error("La solicitud anterior ya no está activa. Elegí un horario nuevo.",409);
       return this.bookingReply(previous,this.staffInfo(previous.barber),200);
     }
+    const closure=closureReason(p.day);
+    if(closure)return json({error:"El local estará cerrado: "+closure+". Elegí otro día.",closure},409);
     if(payment&&p.day===today()&&p.start<minuteNow()+30)return error("Para pagar online elegí un turno con al menos 30 minutos de anticipación. También podés consultar por WhatsApp.",409);
     const id=crypto.randomUUID(),status=who?"booked":"pending",now=Date.now(),expires=who?0:now+(payment?25:20)*60000;
     const lookupToken=payment?.lookup||token();
@@ -284,7 +292,7 @@ export class NuevaAgenda {
     const b=this.staffInfo(appt.barber);
     if(!b?.active)return false;
     if(this.row("SELECT 1 FROM attendance WHERE barber=? AND day=? AND absent>0",appt.barber,appt.day))return false;
-    if(appt.status!=="pending"&&(appt.day<today()||(appt.day===today()&&appt.start<minuteNow())))return false;
+    if(appt.status!=="pending"&&(closureReason(appt.day)||appt.day<today()||(appt.day===today()&&appt.start<minuteNow())))return false;
     const overlap=this.row(`SELECT 1 FROM appointments WHERE barber=? AND day=? AND id<>? AND status IN ('pending','booked','done','absent') AND ${LIVE_APPT} AND ?<start+duration AND ?>start LIMIT 1`,appt.barber,appt.day,appt.id,appt.start,appt.start+appt.duration);
     return !overlap;
   }
@@ -314,7 +322,7 @@ export class NuevaAgenda {
     if(!await this.permit(req,"mp-start",5,900000))return error("Demasiadas solicitudes de pago. Probá en unos minutos.",429);
     const email=p.email.trim().toLowerCase(),emailHash=await hash(email),origin=new URL(req.url).origin;
     const created=await this.create(p,null,{emailHash,mode:cfg.mode,origin,lookup:token(),payerEmail:email},origin).json();
-    if(!created.ok)return error(created.error||"No se pudo reservar ese turno.",409);
+    if(!created.ok)return created.closure?json({error:created.error,closure:created.closure},409):error(created.error||"No se pudo reservar ese turno.",409);
     const t=this.row("SELECT * FROM appointments WHERE id=?",created.reference),m=this.mpInfo(t.id);
     if(!m||m.email_hash!==emailHash||m.mode!==cfg.mode||m.origin!==origin)return error("La solicitud de pago no coincide.",409);
     if(m.order_id||m.state!=="creating")return json(this.mpView(m,t,true),200);
@@ -1017,7 +1025,7 @@ export class NuevaAgenda {
       if(this.expire())this.broadcast();
       if(path==="/api/mp/webhook"&&site==="owner")return await this.webhookMP(req);
       if(path==="/api/calendar.ics"&&req.method==="GET")return await this.calendarICS(req,u);
-      if(path==="/api/public"&&req.method==="GET")return json({services,barbers:this.publicStaff(true),today:today(),maxDate:addDays(today(),60),payments:this.mpFeatures(),email:this.emailFeatures()});
+      if(path==="/api/public"&&req.method==="GET")return json({services,barbers:this.publicStaff(true),today:today(),maxDate:addDays(today(),60),closures:closuresBetween(today(),addDays(today(),60)),payments:this.mpFeatures(),email:this.emailFeatures()});
       if(path==="/api/slots"&&req.method==="GET")return json(this.available(u.searchParams.get("barber"),u.searchParams.get("service"),u.searchParams.get("day")));
       let p={};if(req.method==="POST"){const raw=await req.text();if(raw.length>20000)return error("Solicitud demasiado grande.",413);try{p=JSON.parse(raw)}catch{return error("Datos incorrectos.")}if(!p||typeof p!=="object"||Array.isArray(p))return error("Datos incorrectos.")}
       if(path==="/api/login"&&req.method==="POST"){if(p.role!==site)return error("Este acceso pertenece a otro sitio.",403);return await this.signIn(req,p)}
