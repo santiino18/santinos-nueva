@@ -5,7 +5,7 @@ import ownerReviewsHTML from "./owner-reviews.html";
 import {eligibleReviewAppointment,reviewRequest} from "./reviews.js";
 export {SantinoReviews} from "./reviews.js";
 import {mpConfig,mpModeId,emailOK,orderIdOK,checkoutURL,orderBody,mpFetch,validWebhook,verifiedOrder,providerPaid,amountCents,shortCode,inspectOrderPayments,searchOrderByReference} from "./mp-prueba.js";
-import {brevoConfig,safeHttpsOrigin,calendarData,buildConfirmationEmail,sendBrevoEmail,CONFIRMATION_SUBJECT,BREVO_IDEMPOTENCY_WINDOW_MS,reconcileBrevoEmail} from "./email.js";
+import {DEFAULT_CLIENT_ORIGIN,brevoConfig,safeHttpsOrigin,calendarData,buildConfirmationEmail,sendBrevoEmail,CONFIRMATION_SUBJECT,BREVO_IDEMPOTENCY_WINDOW_MS,reconcileBrevoEmail} from "./email.js";
 import {insight,canTopic,serviceProfile} from "./insights.js";
 import {serve,allowedRoute,scopeHeader} from "./routing.js";
 // Per-instance admission limits; durable tables remain the source of truth across restarts.
@@ -575,7 +575,7 @@ export class NuevaAgenda {
       }
     }
     const barberName=this.staffInfo(appt.barber)?.name||"Barbero asignado";
-    const clientOrigin=mail.client_origin||this.resolveClientOrigin("","",null);
+    const clientOrigin=safeHttpsOrigin(this.env.PUBLIC_CLIENT_ORIGIN)||DEFAULT_CLIENT_ORIGIN;
     const tpl=buildConfirmationEmail({id:appt.id,code,customer:appt.customer,serviceName:appt.service_name,barberName,day:appt.day,start:appt.start,duration:appt.duration,viewToken:mail.view_token,clientOrigin});
     const res=google?await sendGoogleAppsScriptEmail(cfg,{id:idempotencyKey,toEmail:mail.recipient,...tpl}):await sendBrevoEmail(cfg,{toEmail:mail.recipient,toName:appt.customer,...tpl,idempotencyKey,appointmentId:appt.id});
     const doneAt=Date.now();
@@ -930,7 +930,7 @@ export class NuevaAgenda {
     const t=this.row("SELECT * FROM appointments WHERE id=?",apptId);
     if(!t||!["booked","done"].includes(t.status))return error("El calendario solo está disponible para turnos confirmados.",409);
     const barberName=this.staffInfo(t.barber)?.name||"Barbero asignado";
-    const clientOrigin=mail?.client_origin||mp?.origin||safeHttpsOrigin(u.origin);
+    const clientOrigin=safeHttpsOrigin(this.env.PUBLIC_CLIENT_ORIGIN)||DEFAULT_CLIENT_ORIGIN;
     const cal=calendarData({id:t.id,code:shortCode(t.id),serviceName:t.service_name,barberName,day:t.day,start:t.start,duration:t.duration,viewToken:turno,clientOrigin});
     return new Response(cal.ics,{status:200,headers:{"Content-Type":"text/calendar; charset=utf-8","Content-Disposition":'inline; filename="turno-santinos.ics"',"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer"}});
   }

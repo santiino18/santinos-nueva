@@ -1406,3 +1406,22 @@ await test("Google adapter: uncertain final and wrong success message ID never c
 });
 
 console.log(`\nALL ${results.length} BACKEND TESTS PASSED!`);
+await test("Google adapter: 18 distinct recipients concurrently book and get one correct message each; canonical links and calendars work",async()=>{
+ const h=createHarness(googleEnv()),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie);
+ const domains=["example.com","example.net","example.org"];
+ const bodies=Array.from({length:18},(_,i)=>({barber,service:"corte",day:h.nextOpenDay(3+7*Math.floor(i/9)),start:600+60*(i%9),customer:"Fixture",phone:"3410000000",email:`fixture${i}@${domains[i%3]}`,request_id:crypto.randomUUID()}));
+ const start=Date.now();
+ const responses=await Promise.all(bodies.map(body=>ownerWorker.fetch(new Request(OWNER_ORIGIN+"/api/book",{method:"POST",headers:{Origin:OWNER_ORIGIN,"Content-Type":"application/json",Cookie:cookie,"cf-connecting-ip":"203.0.113.42"},body:JSON.stringify(body)}),h.env)));
+ assert(responses.every(r=>r.status===201));
+ const reservations=await Promise.all(responses.map(r=>r.json()));
+ await h.ctx.flush();if(googleDelivered.size<18){await h.doObj.alarm();await h.ctx.flush()}
+ assert.equal(googleDelivered.size,18);assert.equal(googlePosts.length,18);
+ assert.equal(new Set(googlePosts.map(x=>x.to)).size,18);
+ for(let i=0;i<18;i++){
+   const v=reservations[i],msg=googlePosts.find(x=>x.to===bodies[i].email);
+   assert(msg);assert(msg.html.includes("https://santinos-nueva-clientes.s15472173.workers.dev/?turno="+v.lookup));
+   assert(msg.html.includes("https://santinos-nueva-clientes.s15472173.workers.dev/api/calendar.ics?turno="+v.lookup));
+   const cal=await h.call("client","/api/calendar.ics?turno="+v.lookup);assert.equal(cal.status,200);
+ }
+ console.log("  18 independent Google mock emails:",Date.now()-start,"ms (local mocked provider; not internet delivery)");
+});
