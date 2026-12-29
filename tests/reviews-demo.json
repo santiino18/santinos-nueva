@@ -1,0 +1,21 @@
+{
+  "demoOnly": true,
+  "label": "EJEMPLOS FICTICIOS — no son clientes reales; exclusivo de pruebas",
+  "items": [
+    {"name":"Demo 01","rating":5,"comment":"Muy buena atención y un corte impecable."},
+    {"name":"Demo 02","rating":4.5,"comment":"Re bien el fade, me gusto como quedo."},
+    {"name":"Demo 03","rating":5,"comment":"Excelente disposición para escuchar lo que buscaba y ajustar cada detalle del servicio."},
+    {"name":"Demo 04","rating":4.5,"comment":"Muy copado todo, volveria sin duda."},
+    {"name":"Demo 05","rating":5,"comment":"El ambiente es agradable y el trato, muy respetuoso."},
+    {"name":"Demo 06","rating":5,"comment":"De diez."},
+    {"name":"Demo 07","rating":4.5,"comment":"Que buena atencion, quede conforme."},
+    {"name":"Demo 08","rating":5,"comment":"Me explicaron cómo peinarme en casa y el resultado fue el que esperaba."},
+    {"name":"Demo 09","rating":4.5,"comment":"Muy recomendable."},
+    {"name":"Demo 10","rating":5,"comment":"Me encanto el degradado, quedo prolijo."},
+    {"name":"Demo 11","rating":5,"comment":"Valoro especialmente la puntualidad y la dedicación durante todo el turno."},
+    {"name":"Demo 12","rating":4.5,"comment":"Buen servicio y excelente onda."},
+    {"name":"Demo 13","rating":5,"comment":"Los pibes unos genios, re comodo el lugar."},
+    {"name":"Demo 14","rating":5,"comment":"Volví a confiar en un cambio de look y terminé muy satisfecho."},
+    {"name":"Demo 15","rating":4.5,"comment":"Me atendieron barbaro, gracias!"}
+  ]
+}

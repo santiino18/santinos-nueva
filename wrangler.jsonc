@@ -22,6 +22,10 @@
       {
         "name": "AGENDA",
         "class_name": "NuevaAgenda"
+      },
+      {
+        "name": "REVIEWS",
+        "class_name": "SantinoReviews"
       }
     ]
   },
@@ -30,6 +34,12 @@
       "tag": "v1",
       "new_sqlite_classes": [
         "NuevaAgenda"
+      ]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": [
+        "SantinoReviews"
       ]
     }
   ],

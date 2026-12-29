@@ -1,0 +1,96 @@
+<style>
+#owner-review-box{margin:22px 0;overflow-wrap:anywhere}#owner-review-box summary{cursor:pointer;font-weight:700;color:#c8ff3d;min-height:44px;display:flex;align-items:center}#owner-review-box article{border-top:1px solid #46512f;padding:14px 0}#owner-review-box .rv-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}#owner-review-box input,#owner-review-box select{min-height:44px;max-width:100%;width:100%;font:inherit;background:#151710;color:#fff;padding:10px;border:1px solid #59634c;border-radius:9px}#owner-review-box button:focus-visible,#owner-review-box summary:focus-visible,#owner-review-box input:focus-visible{outline:2px solid #c8ff3d;outline-offset:3px}#owner-review-box [hidden]{display:none!important}
+</style>
+<section class="section card" id="owner-review-box" aria-labelledby="owner-review-title">
+  <details id="owner-review-details">
+    <summary id="owner-review-title">Opiniones verificadas · gestión</summary>
+    <p>En un turno realizado, elegí «Enlace de opinión». Confirmá que fue una visita real y compartí el enlace con el cliente. Dura 14 días y se usa una sola vez. Generar uno nuevo invalida el anterior.</p>
+    <div id="owner-review-link-box" hidden>
+      <label class="control"><span>Enlace privado para el cliente</span><input id="owner-review-link" type="text" readonly autocomplete="off" spellcheck="false"></label>
+      <button class="btn primary" id="owner-review-copy" type="button">Copiar enlace</button>
+      <button class="btn" id="owner-review-clear" type="button">Ocultar enlace</button>
+    </div>
+    <p class="msg" id="owner-review-status" role="status" aria-live="polite"></p>
+    <div class="rv-actions">
+      <button class="btn small" id="owner-review-load" type="button">Actualizar opiniones</button>
+      <button class="btn small" id="owner-review-prev" type="button" disabled>Anterior</button>
+      <button class="btn small" id="owner-review-next" type="button" disabled>Siguiente</button>
+    </div>
+    <p class="muted">Moderá únicamente spam, abuso, datos privados o contenido ajeno al servicio. Las críticas válidas, incluidas las puntuaciones bajas, deben permanecer visibles.</p>
+    <div id="owner-review-list" aria-live="polite"></div>
+  </details>
+</section>
+<script id="owner-review-script">
+(()=>{
+"use strict";
+const box=document.getElementById("owner-review-box");if(!box)return;
+const el=id=>document.getElementById(id),details=el("owner-review-details"),status=el("owner-review-status"),list=el("owner-review-list");
+const node=(tag,text)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;return n};
+const say=text=>{status.textContent=text};
+let page=1,loading=false,issueBusy=false,epoch=0;
+async function req(path,body){
+  const res=await fetch(path,{method:body===undefined?"GET":"POST",headers:body===undefined?{}:{"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body),credentials:"same-origin",cache:"no-store"});
+  let v;try{v=await res.json()}catch{throw Error("Opiniones temporalmente no disponibles.")}
+  if(!res.ok)throw Error(v.error||"No se pudo completar.");
+  return v;
+}
+function clearLink(){el("owner-review-link").value="";el("owner-review-link-box").hidden=true}
+function draw(row){
+  const card=node("article"),title=node("strong",(row.rating||0).toLocaleString("es-AR")+" / 5 · "+(row.name||"Cliente verificado"));
+  card.append(title,node("p",row.comment),node("p",row.visible?"Publicada":"Oculta · "+row.reason));
+  const actions=node("div");actions.className="rv-actions";
+  const button=node("button",row.visible?"Ocultar por incumplimiento":"Restaurar");button.className="btn small";button.type="button";
+  let select;
+  if(row.visible){
+    select=node("select");select.setAttribute("aria-label","Motivo de moderación");
+    [["","Elegí un motivo"],["spam","Spam"],["abuso","Lenguaje abusivo"],["datos_privados","Datos privados"],["tema_ajeno","Tema ajeno al servicio"]].forEach(([v,t])=>{const opt=node("option",t);opt.value=v;select.append(opt)});
+    actions.append(select);
+  }
+  button.addEventListener("click",async()=>{
+    if(row.visible&&!select.value){say("Elegí un motivo; la puntuación no es un motivo.");return}
+    if(row.visible&&!confirm("¿Ocultar exclusivamente por el motivo indicado?"))return;
+    button.disabled=true;
+    try{await req("/api/reviews/moderate",{id:row.id,action:row.visible?"hide":"restore",reason:select?.value});await load(page)}
+    catch(e){say(e.message)}finally{button.disabled=false}
+  });
+  actions.append(button);card.append(actions);return card;
+}
+async function load(n=1){
+  if(loading)return;loading=true;const current=epoch;
+  el("owner-review-load").disabled=true;say("Cargando opiniones…");
+  try{
+    const v=await req("/api/reviews/owner?page="+n);if(current!==epoch)return;
+    page=v.page;list.replaceChildren();
+    for(const row of v.items)list.append(draw(row));
+    if(!v.items.length)list.append(node("p","Todavía no hay opiniones."));
+    say(v.count+" opiniones publicadas"+(v.average===null?"":(" · promedio "+Number(v.average).toLocaleString("es-AR",{maximumFractionDigits:2})+" / 5")));
+    el("owner-review-prev").disabled=page<=1;el("owner-review-next").disabled=!v.hasMore;
+  }catch(e){say(e.message)}finally{loading=false;el("owner-review-load").disabled=false}
+}
+document.addEventListener("click",async ev=>{
+  const b=ev.target.closest("[data-review-link]");if(!b||issueBusy||document.getElementById("app").hidden)return;
+  if(!confirm("Confirmá que este turno fue una visita real, no una prueba. Si ya generaste un enlace, quedará invalidado. ¿Crear enlace?"))return;
+  const current=epoch;issueBusy=true;b.disabled=true;details.open=true;clearLink();say("Generando enlace…");
+  try{
+    const v=await req("/api/reviews/issue",{id:b.dataset.reviewLink,confirmedReal:true});
+    if(current!==epoch)return;
+    el("owner-review-link").value=v.link;el("owner-review-link-box").hidden=false;
+    say("Enlace listo. Compartilo únicamente con el cliente de ese turno.");
+    box.scrollIntoView({block:"nearest",behavior:matchMedia("(prefers-reduced-motion: reduce)").matches?"auto":"smooth"});
+    el("owner-review-copy").focus({preventScroll:true});
+  }catch(e){say(e.message)}finally{issueBusy=false;b.disabled=false}
+});
+el("owner-review-copy").addEventListener("click",async()=>{
+  const field=el("owner-review-link");
+  try{await navigator.clipboard.writeText(field.value);say("Enlace copiado.")}
+  catch{field.focus();field.select();field.setSelectionRange(0,field.value.length);say("Seleccioná y copiá el enlace.")}
+});
+el("owner-review-clear").addEventListener("click",()=>{clearLink();say("Enlace oculto. Podés generar uno nuevo si hace falta.")});
+el("owner-review-load").addEventListener("click",()=>load(1));
+el("owner-review-prev").addEventListener("click",()=>load(page-1));
+el("owner-review-next").addEventListener("click",()=>load(page+1));
+details.addEventListener("toggle",()=>{if(details.open&&!issueBusy&&!list.childNodes.length)load(1)});
+const app=el("app");
+new MutationObserver(()=>{if(app.hidden){epoch++;clearLink();details.open=false;list.replaceChildren();say("");page=1;}}).observe(app,{attributes:true,attributeFilter:["hidden"]});
+})();
+</script>
