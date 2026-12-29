@@ -16,3 +16,22 @@ test('new image is a static JPEG, available only via GET/HEAD; no agenda access'
  assert.equal(serveEmailPhoto('/assets/email-tools.jpg','POST').status,405);
  assert.equal((await serveEmailPhoto('/assets/email-tools.jpg','HEAD').arrayBuffer()).byteLength,0);
 });
+test('actual links have absolute HTTPS destinations; clear demo links never use a synthetic reservation token', async()=>{
+ const origin='https://santinos-nueva-clientes.s15472173.workers.dev',token='ab'.repeat(32);
+ const fixture={id:'synthetic',code:'SNT-DEMO0000',customer:'Alex',serviceName:'Mullet Moderno',barberName:'Nicolás',day:'2027-01-05',start:1050,duration:50,viewToken:token,clientOrigin:origin};
+ const {htmlContent:html}=buildConfirmationEmail(fixture);
+ const urls=[...html.matchAll(/href="([^"]+)"/g)].map(m=>new URL(m[1].replaceAll('&amp;','&')));
+ assert(urls.every(u=>u.protocol==='https:'));
+ assert(urls.some(u=>u.origin===origin&&u.pathname==='/'&&u.searchParams.get('turno')===token));
+ assert(urls.some(u=>u.origin===origin&&u.pathname==='/api/calendar.ics'&&u.searchParams.get('turno')===token));
+ const g=urls.find(u=>u.hostname==='calendar.google.com');
+ assert.equal(g.searchParams.get('dates'),'20270105T203000Z/20270105T212000Z');
+ assert(urls.some(u=>u.hostname==='www.google.com'&&u.searchParams.get('query').includes('Pellegrini 1648')));
+ assert(urls.some(u=>u.hostname==='wa.me'));
+ const preview=await serve(new Request('https://santinos-nueva.s15472173.workers.dev/assets/email-preview.html'),{},'owner','');
+ assert.equal(preview.status,200);const sample=await preview.text();
+ assert.match(sample,/SIN RESERVA REAL/);assert.match(sample,/Abrir sitio de turnos/);assert.doesNotMatch(sample,/\?turno=/);
+ const demo=await serve(new Request('https://santinos-nueva.s15472173.workers.dev/assets/email-demo.ics'),{},'owner','');
+ assert.equal(demo.status,200);const ics=await demo.text();
+ assert.match(ics,/STATUS:TENTATIVE/);assert.doesNotMatch(ics,/VALARM/);assert(ics.split('\r\n').every(line=>Buffer.byteLength(line)<=75));
+});
