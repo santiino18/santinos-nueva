@@ -127,7 +127,7 @@ export function buildConfirmationEmail({ id, code, customer, serviceName, barber
   const hourStr = `${clock(start)} hs`;
   const durStr = `${duration} min`;
   const viewUrl = demo ? origin + "/" : `${origin}/?turno=${encodeURIComponent(viewToken)}`;
-  const logoUrl = origin ? `${origin}/assets/logo.jpg` : "";
+  const logoUrl = "https://santinos-nueva.s15472173.workers.dev/assets/logo.jpg";
   const editorialUrl = "https://santinos-nueva.s15472173.workers.dev/assets/email-tools.jpg";
   const cal = calendarData({ id, code, serviceName: demo ? "PRUEBA · " + serviceName : serviceName, barberName, day, start, duration, viewToken, clientOrigin: demo ? "" : origin, demo });
   const appleUrl = demo ? "https://santinos-nueva.s15472173.workers.dev/assets/email-demo.ics" : cal.appleUrl;
