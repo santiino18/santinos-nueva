@@ -82,6 +82,10 @@ let mpDropCreateResponseAfterAccept = false;
 let mpForceCancelDenied = false;
 let mpSearchReturnEmpty = false;
 let mpRetryPostStatus = 0;
+let mpPostGate=null,mpGetGate=null,brevoDelay=0,brevoActive=0,brevoMaxActive=0;
+const delay=ms=>new Promise(r=>setTimeout(r,ms));
+const latch=()=>{let release;const promise=new Promise(r=>{release=r});return {promise,release}};
+async function until(test){const end=Date.now()+3000;while(!test()){if(Date.now()>end)throw Error("fixture timeout");await delay(1)}}
 
 const brevoPostCalls = [];
 const brevoDelivered = [];
@@ -107,6 +111,7 @@ globalThis.fetch = async (url, init = {}) => {
     if (mpForceNetworkError) throw new TypeError("Simulated MP network error");
 
     if (method === "POST" && parsed.pathname === "/v1/orders") {
+      if(mpPostGate)await mpPostGate;
       const idem = headers["X-Idempotency-Key"];
       assert.ok(idem, "Create order must include X-Idempotency-Key");
       const existing = [...mpOrders.values()].find((o) => o._idem === idem);
@@ -155,6 +160,7 @@ globalThis.fetch = async (url, init = {}) => {
     }
     const mGet = parsed.pathname.match(/^\/v1\/orders\/([^/]+)$/);
     if (method === "GET" && mGet) {
+      if(mpGetGate)await mpGetGate;
       const o = mpOrders.get(decodeURIComponent(mGet[1]));
       if (!o) return new Response(JSON.stringify({ error: "order_not_found" }), { status: 404 });
       return new Response(JSON.stringify(o), { status: 200 });
@@ -180,6 +186,7 @@ globalThis.fetch = async (url, init = {}) => {
     assert.equal(init.headers["api-key"], BREVO_KEY);
     assert.equal(init.redirect, "error", "sendBrevoEmail must pass redirect: 'error'");
     brevoPostCalls.push(body);
+    if(brevoDelay){brevoActive++;brevoMaxActive=Math.max(brevoMaxActive,brevoActive);await delay(brevoDelay);brevoActive--}
     if (brevoNetworkFail) throw new TypeError("Simulated Brevo timeout");
     if (brevoStatus >= 400) {
       return new Response(JSON.stringify({ code: "error", message: "provider error" }), { status: brevoStatus });
@@ -349,6 +356,7 @@ async function test(name, fn) {
   mpForceCancelDenied = false;
   mpSearchReturnEmpty = false;
   mpRetryPostStatus = 0;
+  mpPostGate=mpGetGate=null;brevoDelay=brevoActive=brevoMaxActive=0;
   brevoStatus = 201;
   brevoNetworkFail = false;
   brevoAcceptThenDrop = false;
@@ -1147,6 +1155,89 @@ await test("Review Extra 3: Alarms respect next_check for processing+expired, ba
     assert.equal(h.storage.db.prepare("SELECT review, next_check FROM mp_orders WHERE appointment=?").get(s2.reference).review, 1);
     assert.equal(await h.storage.getAlarm(), null, "Once s1 expired and s2 is in review, no alarm should remain");
   }
+});
+
+
+await test("Concurrency: repeated same checkout during provider delay issues one POST and one held booking",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie),day=h.nextOpenDay(3);
+ const body={barber,service:"corte",day,start:600,customer:"Fixture",phone:"3410000000",email:"test@example.com",request_id:crypto.randomUUID()};
+ const gate=latch();mpPostGate=gate.promise;
+ const first=h.call("client","/api/mp/start",{method:"POST",body,ip:"198.51.100.21"});
+ try{
+   await until(()=>mpCalls.filter(x=>x.method==="POST"&&x.path==="/v1/orders").length===1);
+   const duplicate=await h.call("client","/api/mp/start",{method:"POST",body,ip:"198.51.100.22"});
+   assert.equal(duplicate.status,202);
+   assert.equal((await duplicate.json()).payment,"creating");
+   assert.equal(mpCalls.filter(x=>x.method==="POST"&&x.path==="/v1/orders").length,1);
+   assert.equal(h.storage.db.prepare("SELECT COUNT(*) n FROM appointments").get().n,1);
+   const m=h.storage.db.prepare("SELECT last_checked,next_check,provider_detail FROM mp_orders").get();
+   assert.equal(m.provider_detail,"creacion_en_curso");assert(m.last_checked>0&&m.next_check>0);
+   assert(await h.storage.getAlarm());
+ }finally{gate.release();mpPostGate=null}
+ assert.equal((await first).status,201);assert.equal(mpOrders.size,1);
+});
+await test("Concurrency: MP overload returns retryable 503 before reservation; retry same request succeeds",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie),day=h.nextOpenDay(3);
+ const orders=Array.from({length:9},(_,i)=>({barber,service:"corte",day,start:600+60*i,customer:"Fixture",phone:"3410000000",email:`test${i}@example.com`,request_id:crypto.randomUUID()}));
+ const call=(body,i)=>h.call("client","/api/mp/start",{method:"POST",body,ip:"198.51.100."+(i+30)});
+ const gate=latch();mpPostGate=gate.promise;
+ const pending=orders.slice(0,8).map(call);
+ try{
+   await until(()=>mpCalls.filter(x=>x.method==="POST"&&x.path==="/v1/orders").length===8);
+   const excess=await call(orders[8],8);assert.equal(excess.status,503);assert.equal(excess.headers.get("Retry-After"),"2");
+   assert.equal(h.storage.db.prepare("SELECT COUNT(*) n FROM appointments").get().n,8);
+ }finally{gate.release();mpPostGate=null}
+ assert((await Promise.all(pending)).every(r=>r.status===201));
+ assert.equal((await call(orders[8],8)).status,201);assert.equal(mpOrders.size,9);
+});
+await test("Concurrency: identical payment polling does not launch another slow GET",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie),day=h.nextOpenDay(3);
+ const started=await (await h.call("client","/api/mp/start",{method:"POST",body:{barber,service:"corte",day,start:600,customer:"Fixture",phone:"3410000000",email:"test@example.com",request_id:crypto.randomUUID()}})).json();
+ const gate=latch();mpGetGate=gate.promise;const checks=()=>mpCalls.filter(x=>x.method==="GET"&&x.path.startsWith("/v1/orders/")).length;
+ const first=h.call("client","/api/mp/status",{method:"POST",body:{lookup:started.lookup}});
+ try{
+   await until(()=>checks()===1);
+   h.storage.db.prepare("UPDATE mp_orders SET last_checked=0 WHERE appointment=?").run(started.reference);
+   const second=await h.call("client","/api/booking",{method:"POST",body:{lookup:started.lookup}});
+   assert.equal(second.status,200);assert.equal(checks(),1);
+ }finally{gate.release();mpGetGate=null}
+ assert.equal((await first).status,200);assert.equal(checks(),1);
+});
+await test("Concurrency: 100 simultaneous local requests to two available barbers retain only 2 non-overlapping slots",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie();await h.seedBarber(cookie,"Uno");await h.seedBarber(cookie,"Dos");
+ const day=h.nextOpenDay(3),started=Date.now();
+ const all=await Promise.all(Array.from({length:100},(_,i)=>h.call("client","/api/request",{method:"POST",ip:"198.51.100."+(i+1),body:{barber:"any",service:"corte",day,start:600,customer:"Fixture",phone:"3410000000",request_id:crypto.randomUUID()}})));
+ assert.equal(all.filter(r=>r.status===201).length,2);assert.equal(all.filter(r=>r.status===409).length,98);
+ assert.equal(h.storage.db.prepare("SELECT COUNT(DISTINCT barber) n FROM appointments WHERE day=? AND start=600 AND status='pending'").get(day).n,2);
+ assert.equal(mpCalls.length,0);console.log("  100 competing local bookings:",Date.now()-started,"ms (SQLite/mock)");
+});
+await test("Concurrency: 18 independent confirmations return before Brevo, bounded immediate mail queue sends once",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie);
+ brevoDelay=100;
+ const bodies=Array.from({length:18},(_,i)=>({barber,service:"corte",day:h.nextOpenDay(3+7*Math.floor(i/9)),start:600+60*(i%9),customer:"Fixture",phone:"3410000000",email:`mail${i}@example.com`,request_id:crypto.randomUUID()}));
+ // Use the actual worker entry point without the harness flush after each response.
+ const start=Date.now();
+ const responses=await Promise.all(bodies.map(body=>ownerWorker.fetch(new Request(OWNER_ORIGIN+"/api/book",{method:"POST",headers:{Origin:OWNER_ORIGIN,"Content-Type":"application/json",Cookie:cookie,"cf-connecting-ip":"203.0.113.42"},body:JSON.stringify(body)}),h.env)));
+ const bookedMs=Date.now()-start;assert(responses.every(r=>r.status===201));assert(brevoDelivered.length===0,"booking responses must not wait for delayed email provider");
+ // Public agenda remains responsive during active email network requests.
+ const pub=await ownerWorker.fetch(new Request(OWNER_ORIGIN+"/api/public"),h.env);assert.equal(pub.status,200);
+ await h.ctx.flush();const sentMs=Date.now()-start;
+ if(brevoDelivered.length<18){await h.doObj.alarm();await h.ctx.flush()}
+ assert.equal(brevoDelivered.length,18);assert.equal(new Set(brevoDelivered.map(x=>x.email)).size,18);
+ assert.equal(brevoPostCalls.length,18);assert(brevoMaxActive<=3&&brevoMaxActive>=2);
+ assert.equal(h.storage.db.prepare("SELECT COUNT(*) n FROM booking_emails WHERE state='sent'").get().n,18);
+ assert(Date.now()-start<20000);console.log("  18 confirmations:",bookedMs,"ms response, first drain:",sentMs,"ms; all mail:",Date.now()-start,"ms; max concurrent mock sends:",brevoMaxActive);
+});
+await test("Concurrency: missing Brevo config backs off whole queue; obsolete rows cannot spin alarms",async()=>{
+ const h=createHarness({BREVO_API_KEY:"",BREVO_SENDER_EMAIL:""}),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie),day=h.nextOpenDay(3);
+ const r=await h.call("owner","/api/book",{method:"POST",cookie,body:{barber,service:"corte",day,start:600,customer:"Fixture",phone:"3410000000",email:"test@example.com"}});
+ assert.equal(r.status,201);const v=await r.json();
+ let state=h.storage.db.prepare("SELECT state,next_retry,last_error FROM booking_emails WHERE appointment=?").get(v.reference);
+ assert.equal(state.state,"queued");assert.equal(state.last_error,"config_pendiente");assert(state.next_retry>Date.now()+240000);
+ h.storage.db.prepare("UPDATE appointments SET status='done' WHERE id=?").run(v.reference);
+ h.storage.db.prepare("UPDATE booking_emails SET next_retry=? WHERE appointment=?").run(Date.now()-1,v.reference);
+ await h.doObj.alarm();state=h.storage.db.prepare("SELECT state,next_retry FROM booking_emails WHERE appointment=?").get(v.reference);
+ assert.equal(state.state,"permanent_error");assert.equal(state.next_retry,0);assert.equal(await h.storage.getAlarm(),null);assert.equal(brevoPostCalls.length,0);
 });
 
 console.log(`\nALL ${results.length} BACKEND TESTS PASSED!`);
