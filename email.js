@@ -1,0 +1,335 @@
+// Transactional reservation confirmation emails via Brevo REST API + RFC 5545 (.ics) / Google Calendar links.
+// IMPORTANT: These emails are reservation confirmations only — never payment receipts or invoices.
+import { emailOK } from "./mp-prueba.js";
+
+const BREVO_URL = "https://api.brevo.com/v3/smtp/email";
+const ADDRESS = "Av. Pellegrini 1648, Rosario";
+const MAPS_URL = "https://www.google.com/maps/search/?api=1&query=Av.+Pellegrini+1648%2C+Rosario";
+const DAYS = ["Domingo", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"];
+const MONTHS = [
+  "enero", "febrero", "marzo", "abril", "mayo", "junio",
+  "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"
+];
+
+export const CONFIRMATION_SUBJECT = "Santino’s | Tu turno está confirmado";
+
+export function brevoConfig(env) {
+  const apiKey = typeof env?.BREVO_API_KEY === "string" ? env.BREVO_API_KEY.trim() : "";
+  const senderEmail = typeof env?.BREVO_SENDER_EMAIL === "string" ? env.BREVO_SENDER_EMAIL.trim() : "";
+  if (apiKey.length < 16 || !emailOK(senderEmail)) return null;
+  return { apiKey, senderEmail, senderName: "Santino’s Barbería" };
+}
+
+export function safeHttpsOrigin(value) {
+  try {
+    const u = new URL(String(value || ""));
+    if (u.protocol !== "https:" || u.username || u.password) return "";
+    return u.origin;
+  } catch {
+    return "";
+  }
+}
+
+const clock = (m) => String(Math.floor(m / 60)).padStart(2, "0") + ":" + String(m % 60).padStart(2, "0");
+
+export function formatLongDate(isoDay) {
+  if (typeof isoDay !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(isoDay)) return String(isoDay || "");
+  const dt = new Date(isoDay + "T12:00:00Z");
+  if (!Number.isFinite(dt.getTime())) return isoDay;
+  return `${DAYS[dt.getUTCDay()]} ${dt.getUTCDate()} de ${MONTHS[dt.getUTCMonth()]} de ${dt.getUTCFullYear()}`;
+}
+
+const escHTML = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&#39;"
+}[c]));
+
+const escICS = (v) => String(v ?? "")
+  .replace(/\\/g, "\\\\")
+  .replace(/;/g, "\\;")
+  .replace(/,/g, "\\,")
+  .replace(/\r?\n/g, "\\n");
+
+const toICSDate = (ms) => new Date(ms).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+
+export function calendarData({ id, code, serviceName, barberName, day, start, duration, viewToken, clientOrigin }) {
+  const startMs = Date.parse(`${day}T${clock(start)}:00-03:00`);
+  const endMs = startMs + Math.max(15, Number(duration) || 30) * 60000;
+  const startUTC = toICSDate(startMs);
+  const endUTC = toICSDate(endMs);
+  const stampUTC = toICSDate(Date.now());
+  const origin = safeHttpsOrigin(clientOrigin);
+  const turnUrl = origin ? `${origin}/?turno=${encodeURIComponent(viewToken)}` : "";
+  const summary = `Turno en Santino’s · ${serviceName}`;
+  const detailsLines = [
+    `Reserva confirmada en Santino’s Barbería`,
+    `Servicio: ${serviceName}`,
+    `Barbero: ${barberName}`,
+    `Duración: ${duration} min`,
+    `Código de reserva: ${code}`,
+    `Dirección: ${ADDRESS}`
+  ];
+  if (turnUrl) detailsLines.push(`Ver mi turno: ${turnUrl}`);
+  const detailsText = detailsLines.join("\n");
+
+  const gParams = new URLSearchParams({
+    action: "TEMPLATE",
+    text: summary,
+    dates: `${startUTC}/${endUTC}`,
+    ctz: "America/Argentina/Buenos_Aires",
+    location: `Santino’s Barbería, ${ADDRESS}, Santa Fe`,
+    details: detailsText
+  });
+  const googleUrl = `https://calendar.google.com/calendar/render?${gParams.toString()}`;
+  const appleUrl = origin ? `${origin}/api/calendar.ics?turno=${encodeURIComponent(viewToken)}` : "";
+
+  const icsLines = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//Santinos Barberia//Turnos//ES",
+    "CALSCALE:GREGORIAN",
+    "METHOD:PUBLISH",
+    "BEGIN:VEVENT",
+    `UID:santino-${String(id || code)}@santinos.ar`,
+    `DTSTAMP:${stampUTC}`,
+    `DTSTART:${startUTC}`,
+    `DTEND:${endUTC}`,
+    `SUMMARY:${escICS(summary)}`,
+    `LOCATION:${escICS(`Santino’s Barbería, ${ADDRESS}`)}`,
+    `DESCRIPTION:${escICS(detailsText)}`,
+    ...(turnUrl ? [`URL:${turnUrl}`] : []),
+    "STATUS:CONFIRMED",
+    "BEGIN:VALARM",
+    "TRIGGER:-PT1H",
+    "ACTION:DISPLAY",
+    `DESCRIPTION:${escICS(`Recordatorio: tenés turno en Santino’s (${serviceName})`)}`,
+    "END:VALARM",
+    "END:VEVENT",
+    "END:VCALENDAR"
+  ];
+  return { googleUrl, appleUrl, ics: icsLines.join("\r\n") + "\r\n", startUTC, endUTC };
+}
+
+export function buildConfirmationEmail({ id, code, customer, serviceName, barberName, day, start, duration, viewToken, clientOrigin }) {
+  const origin = safeHttpsOrigin(clientOrigin);
+  const longDate = formatLongDate(day);
+  const hourStr = `${clock(start)} hs`;
+  const durStr = `${duration} min`;
+  const viewUrl = origin ? `${origin}/?turno=${encodeURIComponent(viewToken)}` : MAPS_URL;
+  const logoUrl = origin ? `${origin}/assets/logo.jpg` : "";
+  const salonUrl = origin ? `${origin}/assets/salon.jpg` : "";
+  const cal = calendarData({ id, code, serviceName, barberName, day, start, duration, viewToken, clientOrigin: origin });
+
+  const safeCustomer = escHTML(customer);
+  const safeService = escHTML(serviceName);
+  const safeBarber = escHTML(barberName);
+  const safeDate = escHTML(longDate);
+  const safeHour = escHTML(hourStr);
+  const safeDuration = escHTML(durStr);
+  const safeCode = escHTML(code);
+  const safeAddr = escHTML(ADDRESS);
+
+  const row = (label, value, highlight = false) => `
+    <tr>
+      <td style="padding:11px 0;border-bottom:1px solid #28241a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:12px;letter-spacing:0.12em;text-transform:uppercase;color:#b8b2a6;vertical-align:top;">${label}</td>
+      <td align="right" style="padding:11px 0 11px 12px;border-bottom:1px solid #28241a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:${highlight ? "16px" : "15px"};font-weight:${highlight ? "700" : "600"};color:${highlight ? "#c8ff3d" : "#f5f2eb"};vertical-align:top;${highlight ? "letter-spacing:0.06em;" : ""}">${value}</td>
+    </tr>`;
+
+  const htmlContent = `<!DOCTYPE html>
+<html lang="es-AR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1.0" />
+  <meta name="color-scheme" content="dark light" />
+  <meta name="supported-color-schemes" content="dark light" />
+  <title>${escHTML(CONFIRMATION_SUBJECT)}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#080604;color:#f5f2eb;-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%;">
+  <div style="display:none;max-height:0;overflow:hidden;opacity:0;mso-hide:all;">
+    ${safeCustomer}, tu turno para ${safeService} con ${safeBarber} el ${safeDate} a las ${safeHour} está confirmado. Código: ${safeCode}.
+  </div>
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;background-color:#080604;margin:0;padding:0;">
+    <tr>
+      <td align="center" style="padding:24px 12px 32px 12px;">
+        <table role="presentation" width="580" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:580px;background-color:#14130e;border:1px solid #2c281c;border-radius:18px;overflow:hidden;">
+          <tr>
+            <td align="center" style="padding:28px 24px 16px 24px;background-color:#100c09;border-bottom:1px solid #252218;">
+              ${logoUrl ? `<img src="${escHTML(logoUrl)}" width="92" height="92" alt="Santino’s Barbería" style="display:block;width:92px;height:92px;margin:0 auto 12px auto;border:0;border-radius:14px;font-family:Arial,Helvetica,sans-serif;font-size:20px;font-weight:700;color:#c8ff3d;background-color:#100c09;text-align:center;" />` : `<div style="font-family:Impact,'Arial Narrow',Arial,sans-serif;font-size:28px;letter-spacing:0.06em;color:#f5f2eb;margin-bottom:8px;">SANTINO<span style="color:#c8ff3d;">’S</span></div>`}
+              <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:11px;font-weight:700;letter-spacing:0.24em;text-transform:uppercase;color:#c8ff3d;">
+                RESERVA CONFIRMADA
+              </div>
+            </td>
+          </tr>
+          ${salonUrl ? `
+          <tr>
+            <td style="padding:18px 24px 0 24px;">
+              <img src="${escHTML(salonUrl)}" width="532" alt="Salón de Santino’s Barbería en Av. Pellegrini 1648, Rosario" style="display:block;width:100%;max-width:532px;height:auto;border:1px solid #2b281c;border-radius:12px;color:#e8e5df;font-family:Arial,Helvetica,sans-serif;font-size:13px;" />
+            </td>
+          </tr>` : ""}
+          <tr>
+            <td style="padding:24px 24px 8px 24px;">
+              <h1 style="margin:0 0 10px 0;font-family:Impact,'Arial Narrow','Segoe UI',Arial,sans-serif;font-size:30px;line-height:1.1;font-weight:400;letter-spacing:0.02em;text-transform:uppercase;color:#f5f2eb;">
+                ¡Tu turno está <span style="color:#c8ff3d;">confirmado!</span>
+              </h1>
+              <p style="margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:16px;line-height:1.6;color:#e8e5df;">
+                Hola, <strong style="color:#f5f2eb;">${safeCustomer}</strong>: te esperamos en Santino’s. Acá tenés los datos de tu reserva.
+              </p>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:16px 24px 8px 24px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;background-color:#1b1814;border:1px solid #302c20;border-radius:14px;">
+                <tr>
+                  <td style="padding:6px 18px 6px 18px;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;">
+                      ${row("Código de reserva", safeCode, true)}
+                      ${row("Cliente", safeCustomer)}
+                      ${row("Servicio", safeService)}
+                      ${row("Barbero", safeBarber)}
+                      ${row("Fecha", safeDate)}
+                      ${row("Hora", safeHour)}
+                      ${row("Duración", safeDuration)}
+                      <tr>
+                        <td style="padding:11px 0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:12px;letter-spacing:0.12em;text-transform:uppercase;color:#b8b2a6;vertical-align:top;">Dirección</td>
+                        <td align="right" style="padding:11px 0 11px 12px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:15px;font-weight:600;color:#f5f2eb;vertical-align:top;">${safeAddr}</td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:18px 24px 6px 24px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;">
+                <tr>
+                  <td align="center" bgcolor="#c8ff3d" style="border-radius:12px;background-color:#c8ff3d;">
+                    <a href="${escHTML(viewUrl)}" target="_blank" style="display:block;padding:14px 20px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:14px;font-weight:700;letter-spacing:0.1em;text-transform:uppercase;color:#141008;text-decoration:none;border-radius:12px;">
+                      Consultar mi turno
+                    </a>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:10px 24px 8px 24px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;">
+                <tr>
+                  <td width="50%" style="padding-right:5px;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                      <tr>
+                        <td align="center" style="border:1px solid #4e5633;border-radius:10px;background-color:#202316;">
+                          <a href="${escHTML(cal.googleUrl)}" target="_blank" style="display:block;padding:11px 10px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:13px;font-weight:600;color:#eaffb2;text-decoration:none;border-radius:10px;">
+                            Google Calendar
+                          </a>
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                  <td width="50%" style="padding-left:5px;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                      <tr>
+                        <td align="center" style="border:1px solid #4e5633;border-radius:10px;background-color:#202316;">
+                          <a href="${escHTML(cal.appleUrl || cal.googleUrl)}" target="_blank" style="display:block;padding:11px 10px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:13px;font-weight:600;color:#eaffb2;text-decoration:none;border-radius:10px;">
+                            Apple Calendar
+                          </a>
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+          <tr>
+            <td align="center" style="padding:8px 24px 22px 24px;">
+              <a href="${escHTML(MAPS_URL)}" target="_blank" style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:14px;font-weight:600;color:#c8ff3d;text-decoration:underline;">
+                Cómo llegar · Google Maps (${safeAddr})
+              </a>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:16px 24px 24px 24px;border-top:1px solid #252218;background-color:#100c09;">
+              <p style="margin:0 0 8px 0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:12px;line-height:1.55;color:#d8d3c8;">
+                Este correo es un comprobante de <strong style="color:#f5f2eb;">reserva de turno</strong>. Si necesitás reprogramar o hacer una consulta, escribinos por WhatsApp al <a href="https://wa.me/5493412756955" style="color:#c8ff3d;text-decoration:none;">+54 9 341 275-6955</a>.
+              </p>
+              <p style="margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:11px;line-height:1.5;color:#a8a296;">
+                Santino’s Barbería · ${safeAddr} · Santa Fe, Argentina
+              </p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+  const textLines = [
+    "SANTINO’S BARBERÍA",
+    "¡Tu turno está confirmado!",
+    "",
+    `Hola, ${customer}: te esperamos en Santino’s. Acá tenés los datos de tu reserva:`,
+    "",
+    `• Código de reserva: ${code}`,
+    `• Cliente: ${customer}`,
+    `• Servicio: ${serviceName}`,
+    `• Barbero: ${barberName}`,
+    `• Fecha: ${longDate}`,
+    `• Hora: ${hourStr}`,
+    `• Duración: ${durStr}`,
+    `• Dirección: ${ADDRESS}`,
+    "",
+    `Consultar mi turno: ${viewUrl}`,
+    `Cómo llegar (Google Maps): ${MAPS_URL}`,
+    `Agregar a Google Calendar: ${cal.googleUrl}`,
+    ...(cal.appleUrl ? [`Agregar a Apple Calendar: ${cal.appleUrl}`] : []),
+    "",
+    "Este correo es un comprobante de reserva de turno.",
+    "Consultas o reprogramaciones: WhatsApp +54 9 341 275-6955.",
+    `Santino’s Barbería · ${ADDRESS} · Santa Fe, Argentina`
+  ];
+
+  return {
+    subject: CONFIRMATION_SUBJECT,
+    htmlContent,
+    textContent: textLines.join("\n")
+  };
+}
+
+export async function sendBrevoEmail(cfg, { toEmail, toName, subject, htmlContent, textContent }) {
+  try {
+    const r = await fetch(BREVO_URL, {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        "content-type": "application/json",
+        "api-key": cfg.apiKey
+      },
+      body: JSON.stringify({
+        sender: { name: cfg.senderName, email: cfg.senderEmail },
+        to: [{ email: toEmail, name: toName || "Cliente" }],
+        subject,
+        htmlContent,
+        textContent
+      }),
+      redirect: "error",
+      signal: AbortSignal.timeout(12000)
+    });
+    let data = null;
+    try { data = await r.json(); } catch {}
+    if (r.ok) {
+      const rawId = typeof data?.messageId === "string" ? data.messageId : "";
+      const safeId = /^[A-Za-z0-9_.@<>-]{1,160}$/.test(rawId) ? rawId : "";
+      return { ok: true, status: r.status, messageId: safeId, permanent: false, reason: "" };
+    }
+    const permanent = r.status === 400 || r.status === 422;
+    return { ok: false, status: r.status, messageId: "", permanent, reason: `http_${r.status}` };
+  } catch {
+    return { ok: false, status: 0, messageId: "", permanent: false, reason: "network_error" };
+  }
+}
