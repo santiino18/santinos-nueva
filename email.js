@@ -301,7 +301,27 @@ export function buildConfirmationEmail({ id, code, customer, serviceName, barber
   };
 }
 
-export async function sendBrevoEmail(cfg, { toEmail, toName, subject, htmlContent, textContent }) {
+export const BREVO_IDEMPOTENCY_WINDOW_MS = 25 * 60 * 1000;
+const BREVO_EMAILS_URL = "https://api.brevo.com/v3/smtp/emails";
+const safeMsgId = (raw) => {
+  const s = typeof raw === "string" ? raw : "";
+  return /^[A-Za-z0-9_.@<>-]{1,160}$/.test(s) ? s : "";
+};
+
+export async function sendBrevoEmail(cfg, { toEmail, toName, subject, htmlContent, textContent, idempotencyKey, appointmentId }) {
+  const payload = {
+    sender: { name: cfg.senderName, email: cfg.senderEmail },
+    to: [{ email: toEmail, name: toName || "Cliente" }],
+    subject,
+    htmlContent,
+    textContent
+  };
+  const customHeaders = {};
+  if (idempotencyKey) customHeaders.idempotencyKey = idempotencyKey;
+  if (appointmentId) customHeaders["X-Mailin-Custom"] = "santino_appt:" + appointmentId;
+  if (Object.keys(customHeaders).length) payload.headers = customHeaders;
+  payload.tags = appointmentId ? ["santino-confirm", "santino-appt-" + appointmentId] : ["santino-confirm"];
+
   try {
     const r = await fetch(BREVO_URL, {
       method: "POST",
@@ -310,26 +330,100 @@ export async function sendBrevoEmail(cfg, { toEmail, toName, subject, htmlConten
         "content-type": "application/json",
         "api-key": cfg.apiKey
       },
-      body: JSON.stringify({
-        sender: { name: cfg.senderName, email: cfg.senderEmail },
-        to: [{ email: toEmail, name: toName || "Cliente" }],
-        subject,
-        htmlContent,
-        textContent
-      }),
+      body: JSON.stringify(payload),
       redirect: "error",
       signal: AbortSignal.timeout(12000)
     });
     let data = null;
     try { data = await r.json(); } catch {}
     if (r.ok) {
-      const rawId = typeof data?.messageId === "string" ? data.messageId : "";
-      const safeId = /^[A-Za-z0-9_.@<>-]{1,160}$/.test(rawId) ? rawId : "";
-      return { ok: true, status: r.status, messageId: safeId, permanent: false, reason: "" };
+      return { ok: true, deduplicated: false, status: r.status, messageId: safeMsgId(data?.messageId), permanent: false, ambiguous: false, reason: "" };
     }
-    const permanent = r.status === 400 || r.status === 422;
-    return { ok: false, status: r.status, messageId: "", permanent, reason: `http_${r.status}` };
+    if (data?.code === "duplicate_parameter" && (r.status === 400 || r.status === 409)) {
+      return { ok: true, deduplicated: true, status: r.status, messageId: "", permanent: false, ambiguous: false, reason: "duplicate_parameter" };
+    }
+    if (r.status === 400 || r.status === 422) {
+      return { ok: false, deduplicated: false, status: r.status, messageId: "", permanent: true, ambiguous: false, reason: `http_${r.status}` };
+    }
+    if ([401, 403, 429, 503].includes(r.status)) {
+      return { ok: false, deduplicated: false, status: r.status, messageId: "", permanent: false, ambiguous: false, reason: `http_${r.status}` };
+    }
+    return { ok: false, deduplicated: false, status: r.status, messageId: "", permanent: false, ambiguous: true, reason: `http_${r.status}` };
   } catch {
-    return { ok: false, status: 0, messageId: "", permanent: false, reason: "network_error" };
+    return { ok: false, deduplicated: false, status: 0, messageId: "", permanent: false, ambiguous: true, reason: "network_error" };
   }
 }
+
+export async function reconcileBrevoEmail(cfg, { appointmentId, toEmail, subject, code, viewToken, sinceMs }) {
+  const now = Date.now();
+  const baseSince = Math.min(sinceMs || now, now);
+  const startDate = new Date(baseSince - 86400000).toISOString().slice(0, 10);
+  const endDate = new Date(now).toISOString().slice(0, 10);
+  const params = new URLSearchParams({
+    email: toEmail,
+    startDate,
+    endDate,
+    sort: "desc",
+    limit: "20"
+  });
+  try {
+    const r = await fetch(`${BREVO_EMAILS_URL}?${params.toString()}`, {
+      method: "GET",
+      headers: {
+        accept: "application/json",
+        "api-key": cfg.apiKey
+      },
+      redirect: "error",
+      signal: AbortSignal.timeout(10000)
+    });
+    if (!r.ok) {
+      return { state: "unknown", messageId: "", reason: `reconcile_http_${r.status}` };
+    }
+    let data = null;
+    try { data = await r.json(); } catch { return { state: "unknown", messageId: "", reason: "reconcile_bad_json" }; }
+    const list = Array.isArray(data?.transactionalEmails) ? data.transactionalEmails : [];
+    const targetEmail = String(toEmail || "").toLowerCase();
+    const targetTag = "santino-appt-" + appointmentId;
+    const minTs = (sinceMs || 0) - 120000;
+    const candidates = list.filter((item) => {
+      if (String(item?.email || "").toLowerCase() !== targetEmail) return false;
+      if (item?.subject && subject && item.subject !== subject) return false;
+      if (item?.date) {
+        const dt = Date.parse(item.date);
+        if (Number.isFinite(dt) && sinceMs && dt < minTs) return false;
+      }
+      return true;
+    }).slice(0, 5);
+
+    for (const item of candidates) {
+      if (Array.isArray(item?.tags) && item.tags.includes(targetTag)) {
+        return { state: "sent", messageId: safeMsgId(item.messageId || item.uuid) };
+      }
+      const uuidVal = typeof item?.uuid === "string" ? item.uuid : "";
+      if (/^[A-Za-z0-9-]{8,80}$/.test(uuidVal)) {
+        try {
+          const detailRes = await fetch(`${BREVO_EMAILS_URL}/${encodeURIComponent(uuidVal)}`, {
+            method: "GET",
+            headers: {
+              accept: "application/json",
+              "api-key": cfg.apiKey
+            },
+            redirect: "error",
+            signal: AbortSignal.timeout(10000)
+          });
+          if (detailRes.ok) {
+            const detailData = await detailRes.json().catch(() => null);
+            const body = typeof detailData?.body === "string" ? detailData.body : "";
+            if ((viewToken && body.includes(viewToken)) || (code && body.includes(code))) {
+              return { state: "sent", messageId: safeMsgId(item.messageId || uuidVal) };
+            }
+          }
+        } catch {}
+      }
+    }
+    return { state: "not_found", messageId: "", reason: "not_indexed_yet" };
+  } catch {
+    return { state: "unknown", messageId: "", reason: "reconcile_network_error" };
+  }
+}
+

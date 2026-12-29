@@ -1,0 +1,922 @@
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { register } from "node:module";
+import crypto from "node:crypto";
+import { readFileSync } from "node:fs";
+
+register("./html-loader.mjs", import.meta.url);
+
+const { default: ownerWorker, NuevaAgenda } = await import(new URL("../worker-acceso.js", import.meta.url));
+const { serve } = await import(new URL("../routing.js", import.meta.url));
+const { serveAsset } = await import(new URL("../assets.js", import.meta.url));
+const { CONFIRMATION_SUBJECT, BREVO_IDEMPOTENCY_WINDOW_MS } = await import(new URL("../email.js", import.meta.url));
+
+// Synthetic test-only placeholders (never real credentials or personal data)
+const OWNER_PASS = "test-owner-" + "x".repeat(16);
+const MP_LIVE_TOKEN = "APP_USR-" + "0".repeat(32);
+const MP_TEST_TOKEN = "TEST-" + "0".repeat(32);
+const MP_SECRET = "mp-webhook-test-secret-" + "0".repeat(16);
+const BREVO_KEY = "brevo-test-key-" + "0".repeat(24);
+const BREVO_SENDER = "noreply@santinos.example";
+const CLIENT_ORIGIN = "https://clientes.santinos.example";
+const OWNER_ORIGIN = "https://dueno.santinos.example";
+
+function makeStorage() {
+  const db = new DatabaseSync(":memory:");
+  let alarmAt = null;
+  const sql = {
+    exec(query, ...params) {
+      const q = query.trim();
+      const stmt = db.prepare(q);
+      if (/^(SELECT|PRAGMA|WITH)\b/i.test(q)) {
+        return { toArray: () => stmt.all(...params), rowsWritten: 0 };
+      }
+      const res = stmt.run(...params);
+      return { toArray: () => [], rowsWritten: Number(res.changes || 0) };
+    }
+  };
+  return {
+    db,
+    sql,
+    transactionSync(fn) {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const out = fn();
+        db.exec("COMMIT");
+        return out;
+      } catch (e) {
+        db.exec("ROLLBACK");
+        throw e;
+      }
+    },
+    async getAlarm() { return alarmAt; },
+    async setAlarm(ts) { alarmAt = ts; }
+  };
+}
+
+function makeCtx(storage) {
+  const bg = [];
+  const sockets = [];
+  return {
+    storage,
+    bg,
+    waitUntil(p) { bg.push(Promise.resolve(p)); },
+    async flush() {
+      while (bg.length) {
+        const batch = bg.splice(0, bg.length);
+        await Promise.all(batch);
+      }
+    },
+    acceptWebSocket(ws) { sockets.push(ws); },
+    getWebSockets() { return sockets; }
+  };
+}
+
+// Simulated Mercado Pago Orders API & Brevo Transactional Email API
+const mpOrders = new Map();
+const mpCalls = [];
+let mpModeSim = "live";
+let mpForceNetworkError = false;
+let mpDropCreateResponseAfterAccept = false;
+let mpForceCancelDenied = false;
+
+const brevoPostCalls = [];
+const brevoDelivered = [];
+const brevoIdemMap = new Map(); // idempotencyKey -> acceptedAt
+let brevoSearchCalls = 0;
+let brevoStatus = 201;
+let brevoNetworkFail = false;
+let brevoAcceptThenDrop = false;
+let brevoHideFromLogs = false;
+let brevoSearchFail = false;
+
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url, init = {}) => {
+  const u = String(url);
+  if (u.startsWith("https://api.mercadopago.com/")) {
+    const parsed = new URL(u);
+    const path = parsed.pathname + parsed.search;
+    const method = init.method || "GET";
+    const headers = init.headers || {};
+    mpCalls.push({ method, path: parsed.pathname, search: parsed.search, headers, body: init.body ? JSON.parse(init.body) : undefined });
+    assert.equal(init.redirect, "error", "mpFetch must pass redirect: 'error'");
+    if (mpForceNetworkError) throw new TypeError("Simulated MP network error");
+
+    if (method === "POST" && parsed.pathname === "/v1/orders") {
+      const idem = headers["X-Idempotency-Key"];
+      assert.ok(idem, "Create order must include X-Idempotency-Key");
+      const existing = [...mpOrders.values()].find((o) => o._idem === idem);
+      if (existing) return new Response(JSON.stringify(existing), { status: 200 });
+      const body = JSON.parse(init.body);
+      const id = (mpModeSim === "test" ? "ORDTST" : "ORD") + crypto.randomBytes(10).toString("hex").toUpperCase();
+      const order = {
+        id,
+        _idem: idem,
+        type: body.type,
+        processing_mode: body.processing_mode,
+        currency: "ARS",
+        total_amount: body.total_amount,
+        total_paid_amount: "0.00",
+        external_reference: body.external_reference,
+        status: "created",
+        status_detail: "created",
+        checkout_url: `https://www.mercadopago.com.ar/checkout/v1/redirect?pref_id=${id}`,
+        created_date: new Date().toISOString(),
+        last_updated_date: new Date().toISOString(),
+        transactions: { payments: [] }
+      };
+      mpOrders.set(id, order);
+      if (mpDropCreateResponseAfterAccept) {
+        mpDropCreateResponseAfterAccept = false;
+        throw new TypeError("Simulated dropped response after MP accepted order");
+      }
+      return new Response(JSON.stringify(order), { status: 201 });
+    }
+    if (method === "GET" && parsed.pathname === "/v1/orders") {
+      const begin = parsed.searchParams.get("begin_date");
+      const end = parsed.searchParams.get("end_date");
+      const extRef = parsed.searchParams.get("external_reference");
+      assert.ok(begin && end, "Search orders requires begin_date and end_date");
+      const bMs = Date.parse(begin), eMs = Date.parse(end);
+      assert.ok(Number.isFinite(bMs) && Number.isFinite(eMs), "Dates must be RFC3339");
+      assert.ok(eMs >= bMs && eMs - bMs <= 30 * 86400000, "Date range must be <= 30 days");
+      const data = [...mpOrders.values()].filter((o) => !extRef || o.external_reference === extRef);
+      return new Response(JSON.stringify({ data, paging: { total: String(data.length), total_pages: "1", offset: "0", limit: "10" } }), { status: 200 });
+    }
+    const mGet = parsed.pathname.match(/^\/v1\/orders\/([^/]+)$/);
+    if (method === "GET" && mGet) {
+      const o = mpOrders.get(decodeURIComponent(mGet[1]));
+      if (!o) return new Response(JSON.stringify({ error: "order_not_found" }), { status: 404 });
+      return new Response(JSON.stringify(o), { status: 200 });
+    }
+    const mCancel = parsed.pathname.match(/^\/v1\/orders\/([^/]+)\/cancel$/);
+    if (method === "POST" && mCancel) {
+      assert.ok(headers["X-Idempotency-Key"], "Cancel order must include X-Idempotency-Key");
+      assert.equal(init.body, undefined, "Cancel order must not send a request body");
+      const o = mpOrders.get(decodeURIComponent(mCancel[1]));
+      if (!o) return new Response(JSON.stringify({ error: "order_not_found" }), { status: 404 });
+      if (mpForceCancelDenied || o.status === "processing" || o.status === "processed") {
+        return new Response(JSON.stringify({ error: "cannot_cancel_order" }), { status: 409 });
+      }
+      o.status = "canceled";
+      o.status_detail = "canceled_transaction";
+      o.last_updated_date = new Date(Date.now() + 50).toISOString();
+      return new Response(JSON.stringify(o), { status: 200 });
+    }
+    throw new Error("Unexpected MP call: " + method + " " + path);
+  }
+  if (u === "https://api.brevo.com/v3/smtp/email") {
+    const body = JSON.parse(init.body);
+    assert.equal(init.headers["api-key"], BREVO_KEY);
+    assert.equal(init.redirect, "error", "sendBrevoEmail must pass redirect: 'error'");
+    brevoPostCalls.push(body);
+    if (brevoNetworkFail) throw new TypeError("Simulated Brevo timeout");
+    if (brevoStatus >= 400) {
+      return new Response(JSON.stringify({ code: "error", message: "provider error" }), { status: brevoStatus });
+    }
+    const idemKey = body.headers?.idempotencyKey;
+    if (idemKey) {
+      const prevAt = brevoIdemMap.get(idemKey);
+      if (prevAt && Date.now() - prevAt < 30 * 60000) {
+        return new Response(JSON.stringify({ code: "duplicate_parameter", message: "Duplicate idempotencyKey" }), { status: 400 });
+      }
+      brevoIdemMap.set(idemKey, Date.now());
+    }
+    const messageId = `<msg-${brevoDelivered.length + 1}@brevo.example>`;
+    brevoDelivered.push({
+      messageId,
+      uuid: crypto.randomUUID(),
+      email: body.to[0].email,
+      subject: body.subject,
+      tags: body.tags || [],
+      date: new Date().toISOString(),
+      body: body.htmlContent
+    });
+    if (brevoAcceptThenDrop) {
+      brevoAcceptThenDrop = false;
+      throw new TypeError("Simulated TCP drop after Brevo accepted email");
+    }
+    return new Response(JSON.stringify({ messageId }), { status: brevoStatus });
+  }
+  if (u.startsWith("https://api.brevo.com/v3/smtp/emails")) {
+    brevoSearchCalls++;
+    assert.equal(init.headers["api-key"], BREVO_KEY);
+    assert.equal(init.redirect, "error", "reconcileBrevoEmail must pass redirect: 'error'");
+    if (brevoSearchFail) throw new TypeError("Simulated Brevo search error");
+    const parsed = new URL(u);
+    if (parsed.pathname === "/v3/smtp/emails") {
+      const email = (parsed.searchParams.get("email") || "").toLowerCase();
+      const items = brevoHideFromLogs ? [] : brevoDelivered
+        .filter((m) => m.email.toLowerCase() === email)
+        .map(({ messageId, uuid, email: em, subject, tags, date }) => ({ messageId, uuid, email: em, subject, tags, date }));
+      return new Response(JSON.stringify({ transactionalEmails: items }), { status: 200 });
+    }
+    const mDetail = parsed.pathname.match(/^\/v3\/smtp\/emails\/([^/]+)$/);
+    if (mDetail) {
+      const found = brevoHideFromLogs ? null : brevoDelivered.find((m) => m.uuid === decodeURIComponent(mDetail[1]));
+      if (!found) return new Response("{}", { status: 404 });
+      return new Response(JSON.stringify({ email: found.email, subject: found.subject, body: found.body, date: found.date }), { status: 200 });
+    }
+  }
+  return realFetch(url, init);
+};
+
+async function signWebhook(orderId, requestId = crypto.randomUUID(), ts = String(Math.floor(Date.now() / 1000))) {
+  const manifest = `id:${orderId.toLowerCase()};request-id:${requestId};ts:${ts};`;
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(MP_SECRET), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sigBuf = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(manifest));
+  const v1 = Buffer.from(sigBuf).toString("hex");
+  return { requestId, signature: `ts=${ts},v1=${v1}` };
+}
+
+function makeEnv(overrides = {}) {
+  return {
+    OWNER_PASSWORD: OWNER_PASS,
+    MP_MODE: "live",
+    MP_ACCESS_TOKEN: MP_LIVE_TOKEN,
+    MP_WEBHOOK_SECRET: MP_SECRET,
+    BREVO_API_KEY: BREVO_KEY,
+    BREVO_SENDER_EMAIL: BREVO_SENDER,
+    ...overrides
+  };
+}
+
+function createHarness(envOverrides = {}) {
+  const storage = makeStorage();
+  const ctx = makeCtx(storage);
+  const env = makeEnv(envOverrides);
+  const doObj = new NuevaAgenda(ctx, env);
+  env.AGENDA = {
+    idFromName: () => "id",
+    get: () => ({ fetch: (req) => doObj.fetch(req) })
+  };
+
+  async function call(site, path, { method = "GET", body, cookie, headers = {}, ip = "203.0.113.10" } = {}) {
+    const origin = site === "owner" ? OWNER_ORIGIN : CLIENT_ORIGIN;
+    const h = new Headers({ "cf-connecting-ip": ip, ...headers });
+    if (method === "POST" && path !== "/api/mp/webhook") {
+      h.set("Origin", origin);
+      h.set("Content-Type", "application/json");
+    }
+    if (cookie) h.set("Cookie", cookie);
+    const req = new Request(origin + path, {
+      method,
+      headers: h,
+      body: body !== undefined ? JSON.stringify(body) : undefined
+    });
+    const res = await (site === "owner" ? ownerWorker.fetch(req, env) : serve(req, env, "client", "<html>ok</html>"));
+    await ctx.flush();
+    return res;
+  }
+
+  async function ownerCookie() {
+    const res = await call("owner", "/api/login", { method: "POST", body: { role: "owner", password: OWNER_PASS }, ip: "198.51.100.1" });
+    assert.equal(res.status, 200);
+    return res.headers.get("set-cookie").split(";")[0];
+  }
+
+  async function seedBarber(cookie, name = "Barbero Uno") {
+    const res = await call("owner", "/api/staff", {
+      method: "POST",
+      cookie,
+      body: {
+        name,
+        password: "test-barber-password-2026",
+        commission: 50,
+        opening: 600,
+        closing: 1140,
+        sat_opening: 570,
+        saturday: 1110,
+        days: [2, 3, 4, 5, 6],
+        active: true,
+        specialty: "Degradés"
+      }
+    });
+    const j = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(j));
+    return j.id;
+  }
+
+  function nextOpenDay(offsetDays = 3) {
+    const d = new Date(Date.now() - 10800000 + offsetDays * 86400000);
+    while (![2, 3, 4, 5, 6].includes(d.getUTCDay())) d.setUTCDate(d.getUTCDate() + 1);
+    return d.toISOString().slice(0, 10);
+  }
+
+  async function sendMPWebhook(orderId) {
+    const { requestId, signature } = await signWebhook(orderId);
+    return call("owner", `/api/mp/webhook?data.id=${encodeURIComponent(orderId)}&type=order`, {
+      method: "POST",
+      body: { type: "order", data: { id: orderId } },
+      headers: { "Content-Type": "application/json", "x-request-id": requestId, "x-signature": signature }
+    });
+  }
+
+  return { storage, ctx, env, doObj, call, ownerCookie, seedBarber, nextOpenDay, sendMPWebhook };
+}
+
+function assertEmailHasNoPrices(body) {
+  for (const field of [body.htmlContent, body.textContent, body.subject]) {
+    assert.ok(!/\$\s*\d|\bARS\b|factura|comprobante de pago|recibo de pago/i.test(field), "Email leaked payment/price wording");
+  }
+}
+
+const results = [];
+async function test(name, fn) {
+  mpOrders.clear();
+  mpCalls.length = 0;
+  brevoPostCalls.length = 0;
+  brevoDelivered.length = 0;
+  brevoIdemMap.clear();
+  brevoSearchCalls = 0;
+  mpModeSim = "live";
+  mpForceNetworkError = false;
+  mpDropCreateResponseAfterAccept = false;
+  mpForceCancelDenied = false;
+  brevoStatus = 201;
+  brevoNetworkFail = false;
+  brevoAcceptThenDrop = false;
+  brevoHideFromLogs = false;
+  brevoSearchFail = false;
+  await fn();
+  results.push(name);
+  console.log(`PASS: ${name}`);
+}
+
+// 0. wrangler.jsonc invariants
+{
+  const stripJsonc = (s) => s.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+  const rawCfg = readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8");
+  const cfg = JSON.parse(stripJsonc(rawCfg));
+  assert.ok(cfg.compatibility_flags?.includes("fetch_redirect_error"), "Missing fetch_redirect_error");
+  assert.equal(cfg.keep_vars, true, "Missing keep_vars: true");
+  assert.ok(!/APP_USR-|xkeysib-|BEGIN PRIVATE KEY/i.test(rawCfg), "Secret leaked in wrangler.jsonc");
+  console.log("PASS: wrangler.jsonc invariants");
+}
+
+// 1. Static brand assets
+await test("Assets /assets/logo.jpg and /assets/salon.jpg serve valid JPEGs", async () => {
+  const logoRes = serveAsset("/assets/logo.jpg", "GET");
+  assert.equal(logoRes.status, 200);
+  assert.equal(logoRes.headers.get("Content-Type"), "image/jpeg");
+  const logoBuf = new Uint8Array(await logoRes.arrayBuffer());
+  assert.equal(logoBuf[0], 0xff);
+  assert.equal(logoBuf[1], 0xd8);
+
+  const salonRes = serveAsset("/assets/salon.jpg", "GET");
+  assert.equal(salonRes.status, 200);
+  assert.equal(salonRes.headers.get("Content-Type"), "image/jpeg");
+  const salonBuf = new Uint8Array(await salonRes.arrayBuffer());
+  assert.equal(salonBuf[0], 0xff);
+  assert.equal(salonBuf[1], 0xd8);
+
+  const headRes = serveAsset("/assets/logo.jpg", "HEAD");
+  assert.equal(headRes.status, 200);
+  assert.equal((await headRes.arrayBuffer()).byteLength, 0);
+  assert.equal(serveAsset("/assets/logo.jpg", "POST").status, 405);
+});
+
+// 2. Live approved payment + duplicate webhook + Brevo idempotency header + .ics
+await test("Approved LIVE payment confirms booking, sends 1 Brevo email (no prices), serves .ics", async () => {
+  const h = createHarness();
+  const cookie = await h.ownerCookie();
+  const barberId = await h.seedBarber(cookie);
+  const day = h.nextOpenDay(3);
+
+  const startRes = await h.call("client", "/api/mp/start", {
+    method: "POST",
+    body: { barber: barberId, service: "corte", day, start: 660, customer: "Cliente Uno", phone: "3415550101", email: "cliente1@example.com", request_id: crypto.randomUUID() }
+  });
+  assert.equal(startRes.status, 201);
+  const started = await startRes.json();
+  assert.equal(started.payment, "checkout");
+  assert.equal(started.booking, "pending");
+  assert.match(started.code, /^SNT-[A-F0-9]{8}$/);
+  assert.equal(brevoDelivered.length, 0);
+
+  const orderId = [...mpOrders.keys()][0];
+  const order = mpOrders.get(orderId);
+  order.status = "processed";
+  order.status_detail = "accredited";
+  order.total_paid_amount = "20000.00";
+  order.last_updated_date = new Date(Date.now() + 1000).toISOString();
+
+  const [w1, w2, s1] = await Promise.all([
+    h.sendMPWebhook(orderId),
+    h.sendMPWebhook(orderId),
+    h.call("client", "/api/mp/status", { method: "POST", body: { lookup: started.lookup } })
+  ]);
+  assert.equal(w1.status, 200);
+  assert.equal(w2.status, 200);
+  assert.equal(s1.status, 200);
+
+  const st = await (await h.call("client", "/api/mp/status", { method: "POST", body: { lookup: started.lookup } })).json();
+  assert.equal(st.payment, "paid");
+  assert.equal(st.booking, "booked");
+  assert.equal(st.email_sent, true);
+  assert.equal(st.recipient, undefined);
+
+  assert.equal(brevoDelivered.length, 1);
+  const post = brevoPostCalls[0];
+  assert.equal(post.subject, CONFIRMATION_SUBJECT);
+  assert.ok(/^[0-9a-f-]{36}$/i.test(post.headers?.idempotencyKey || ""), "Brevo call must include UUID idempotencyKey");
+  assert.ok(post.tags.includes("santino-appt-" + started.reference), "Brevo call must include appointment tag");
+  assertEmailHasNoPrices(post);
+
+  const icsRes = await h.call("client", `/api/calendar.ics?turno=${started.lookup}`, { method: "GET" });
+  assert.equal(icsRes.status, 200);
+  const ics = await icsRes.text();
+  assert.ok(ics.includes("BEGIN:VCALENDAR") && ics.includes(started.code) && ics.includes("\r\n"));
+
+  const dash = await (await h.call("owner", `/api/dashboard?from=${day}&to=${day}`, { cookie })).json();
+  assert.equal(dash.turns.length, 1);
+  assert.equal(dash.turns[0].code, started.code);
+  assert.equal(dash.turns[0].email_sent, true);
+  assert.equal(dash.turns[0].paid, 20000);
+});
+
+// 3. Review Finding #1: strict isolation of test mode from agenda, stats, and emails
+await test("Finding 1: TEST mode never books production agenda, never alters stats/alerts, and never sends emails", async () => {
+  mpModeSim = "test";
+  const h = createHarness({ MP_MODE: "test", MP_ACCESS_TOKEN: MP_TEST_TOKEN, MP_WEBHOOK_SECRET: "" });
+  const cookie = await h.ownerCookie();
+  const barberId = await h.seedBarber(cookie);
+  const day = h.nextOpenDay(4);
+
+  const startRes = await h.call("client", "/api/mp/start", {
+    method: "POST",
+    body: { barber: barberId, service: "barba", day, start: 660, customer: "Sandbox User", phone: "3415550102", email: "sandbox@example.com", request_id: crypto.randomUUID() }
+  });
+  assert.equal(startRes.status, 201);
+  const started = await startRes.json();
+  const orderId = [...mpOrders.keys()][0];
+  assert.ok(orderId.startsWith("ORDTST"));
+
+  // Slot remains available for real agenda while test order is open
+  const slotsWhilePending = await (await h.call("client", `/api/slots?barber=${barberId}&service=barba&day=${day}`)).json();
+  assert.ok(slotsWhilePending.slots.includes(660), "Test order must not block production slot availability");
+
+  // Email record is completely empty/none in test mode
+  const mailRow = h.storage.db.prepare("SELECT recipient, state FROM booking_emails WHERE appointment=?").get(started.reference);
+  assert.equal(mailRow.recipient, "");
+  assert.equal(mailRow.state, "none");
+
+  // Owner dashboard & AI metrics completely exclude the test order
+  const dashBefore = await (await h.call("owner", `/api/dashboard?from=${day}&to=${day}`, { cookie })).json();
+  assert.equal(dashBefore.turns.length, 0);
+  assert.equal(dashBefore.currentTurns.length, 0);
+  assert.equal(dashBefore.mpAlerts.length, 0);
+  const aiBefore = h.doObj.aiContext("owner", { from: day, to: day }, { role: "owner", id: null });
+  assert.equal(aiBefore.resumen.turnos, 0);
+  assert.equal(aiBefore.resumen.pendientes, 0);
+
+  // Approve test order
+  const order = mpOrders.get(orderId);
+  order.status = "processed";
+  order.status_detail = "accredited";
+  order.total_paid_amount = "15000.00";
+  order.last_updated_date = new Date(Date.now() + 1000).toISOString();
+
+  const st = await (await h.call("client", "/api/mp/status", { method: "POST", body: { lookup: started.lookup } })).json();
+  assert.equal(st.payment, "test_paid");
+  assert.equal(st.booking, "cancelled");
+  assert.equal(st.email_sent, false);
+
+  // Even forcing dispatchEmail directly must not send any email for test orders
+  await h.doObj.dispatchEmail(started.reference);
+  assert.equal(brevoPostCalls.length, 0);
+  assert.equal(brevoDelivered.length, 0);
+
+  const appt = h.storage.db.prepare("SELECT status, paid FROM appointments WHERE id=?").get(started.reference);
+  assert.equal(appt.status, "cancelled");
+  assert.equal(appt.paid, 0);
+
+  const dashAfter = await (await h.call("owner", `/api/dashboard?from=${day}&to=${day}`, { cookie })).json();
+  assert.equal(dashAfter.turns.length, 0);
+  assert.equal(dashAfter.mpAlerts.length, 0);
+  const aiAfter = h.doObj.aiContext("owner", { from: day, to: day }, { role: "owner", id: null });
+  assert.equal(aiAfter.resumen.turnos, 0);
+  assert.equal(aiAfter.resumen.confirmados, 0);
+  assert.equal(aiAfter.resumen.cancelados, 0);
+  assert.equal(aiAfter.resumen.cobrado, 0);
+});
+
+// 4. Review Finding #2A: uncertain creation recovered by external_reference before release
+await test("Finding 2A: Dropped /v1/orders response keeps slot held in expire() and recovers via external_reference in cancelMP()", async () => {
+  const h = createHarness();
+  const cookie = await h.ownerCookie();
+  const barberId = await h.seedBarber(cookie);
+  const day = h.nextOpenDay(3);
+
+  mpDropCreateResponseAfterAccept = true;
+  const r1 = await h.call("client", "/api/mp/start", {
+    method: "POST",
+    body: { barber: barberId, service: "corte", day, start: 660, customer: "Drop Create", phone: "3415550103", email: "DROP@Example.com", request_id: crypto.randomUUID() }
+  });
+  assert.equal(r1.status, 202);
+  const j1 = await r1.json();
+  assert.equal(j1.payment, "creating");
+  assert.equal(mpOrders.size, 1, "Order exists in MP despite dropped HTTP response");
+
+  // Backdate expires -> expire() MUST NOT release while MP order state is unknown!
+  h.storage.db.prepare("UPDATE appointments SET expires=? WHERE id=?").run(Date.now() - 60000, j1.reference);
+  assert.equal(h.doObj.expire(), 0, "expire() must never release uncertain creating order");
+  assert.equal(h.storage.db.prepare("SELECT status FROM appointments WHERE id=?").get(j1.reference).status, "pending");
+
+  // Network error during cancelMP -> 503, slot remains held
+  mpForceNetworkError = true;
+  const cFail = await h.call("client", "/api/mp/cancel", { method: "POST", body: { lookup: j1.lookup } });
+  assert.equal(cFail.status, 503);
+  assert.equal(h.storage.db.prepare("SELECT status FROM appointments WHERE id=?").get(j1.reference).status, "pending");
+
+  // Network restored -> cancelMP searches external_reference, cancels order, verifies canceled, then releases
+  mpForceNetworkError = false;
+  const cOk = await h.call("client", "/api/mp/cancel", { method: "POST", body: { lookup: j1.lookup } });
+  assert.equal(cOk.status, 200);
+  const cancelled = await cOk.json();
+  assert.equal(cancelled.payment, "cancelled");
+  assert.equal(cancelled.booking, "cancelled");
+  assert.ok(mpCalls.some((c) => c.method === "GET" && c.path === "/v1/orders" && c.search.includes("external_reference=santino_" + j1.reference)));
+  assert.ok(mpCalls.some((c) => c.method === "POST" && /^\/v1\/orders\/[^/]+\/cancel$/.test(c.path)));
+  const row = h.storage.db.prepare("SELECT order_id, payer_email, state FROM mp_orders WHERE appointment=?").get(j1.reference);
+  assert.ok(row.order_id);
+  assert.equal(row.payer_email, "");
+  assert.equal(row.state, "cancelled");
+  const slots = await (await h.call("client", `/api/slots?barber=${barberId}&service=corte&day=${day}`)).json();
+  assert.ok(slots.slots.includes(660));
+});
+
+// 5. Review Finding #2B: idempotent seal, alarm expiration verification, and late payment conflict -> review=1
+await test("Finding 2B: Idempotent seal on empty search, alarm() cancels expired checkout, late conflict flags review", async () => {
+  const h = createHarness();
+  const cookie = await h.ownerCookie();
+  const barberId = await h.seedBarber(cookie);
+  const day = h.nextOpenDay(3);
+
+  // Case 1: POST failed without creating order -> after >20s, cancelMP seals idempotency key, cancels, confirms
+  mpForceNetworkError = true;
+  const r1 = await h.call("client", "/api/mp/start", {
+    method: "POST",
+    body: { barber: barberId, service: "corte", day, start: 600, customer: "Seal Case", phone: "3415550104", email: "seal@example.com", request_id: crypto.randomUUID() }
+  });
+  assert.equal(r1.status, 202);
+  const j1 = await r1.json();
+  mpForceNetworkError = false;
+  h.storage.db.prepare("UPDATE mp_orders SET created=? WHERE appointment=?").run(Date.now() - 30000, j1.reference);
+  const c1 = await h.call("client", "/api/mp/cancel", { method: "POST", body: { lookup: j1.lookup } });
+  assert.equal(c1.status, 200);
+  const c1j = await c1.json();
+  assert.equal(c1j.payment, "cancelled");
+  assert.equal(c1j.booking, "cancelled");
+  const sealedPost = mpCalls.find((c) => c.method === "POST" && c.path === "/v1/orders" && c.headers["X-Idempotency-Key"] === j1.reference);
+  assert.ok(sealedPost, "Must seal creation using original appointment idempotency key");
+
+  // Case 2: Checkout order past local deadline -> expire() holds, alarm() cancels & verifies before expiring
+  const s2 = await (await h.call("client", "/api/mp/start", {
+    method: "POST",
+    body: { barber: barberId, service: "corte", day, start: 720, customer: "Exp Case", phone: "3415550105", email: "exp@example.com", request_id: crypto.randomUUID() }
+  })).json();
+  const oid2 = h.storage.db.prepare("SELECT order_id FROM mp_orders WHERE appointment=?").get(s2.reference).order_id;
+  h.storage.db.prepare("UPDATE appointments SET expires=? WHERE id=?").run(Date.now() - 5000, s2.reference);
+  assert.equal(h.doObj.expire(), 0, "expire() must hold unverified checkout order");
+  mpForceNetworkError = true;
+  await h.doObj.alarm();
+  assert.equal(h.storage.db.prepare("SELECT status FROM appointments WHERE id=?").get(s2.reference).status, "pending");
+  mpForceNetworkError = false;
+  await h.doObj.alarm();
+  assert.equal(h.storage.db.prepare("SELECT status FROM appointments WHERE id=?").get(s2.reference).status, "expired");
+  assert.equal(mpOrders.get(oid2).status, "canceled");
+
+  // Case 3: Slot taken by another client -> late accreditation on expired order flags review=1, NO overlap, NO email
+  const s3 = await h.call("client", "/api/request", {
+    method: "POST",
+    body: { barber: barberId, service: "corte", day, start: 720, customer: "New Client", phone: "3415550106", email: "new@example.com", request_id: crypto.randomUUID() }
+  });
+  assert.equal(s3.status, 201);
+  mpOrders.get(oid2).status = "processed";
+  mpOrders.get(oid2).status_detail = "accredited";
+  mpOrders.get(oid2).total_paid_amount = "20000.00";
+  mpOrders.get(oid2).last_updated_date = new Date(Date.now() + 2000).toISOString();
+  await h.sendMPWebhook(oid2);
+
+  const mp2 = h.storage.db.prepare("SELECT state, review, provider_detail FROM mp_orders WHERE appointment=?").get(s2.reference);
+  assert.equal(mp2.state, "review");
+  assert.equal(mp2.review, 1);
+  assert.equal(mp2.provider_detail, "pago_tardio_horario_ocupado");
+  assert.equal(h.storage.db.prepare("SELECT status FROM appointments WHERE id=?").get(s2.reference).status, "expired");
+  assert.equal(brevoDelivered.length, 0);
+  const dash = await (await h.call("owner", `/api/dashboard?from=${day}&to=${day}`, { cookie })).json();
+  assert.ok(dash.mpAlerts.some((a) => a.id === s2.reference && a.state === "review"));
+});
+
+// 6. Review Finding #2C: dropped creation where buyer actually paid before cancelMP()
+await test("Finding 2C: cancelMP recovers already-paid order whose creation response was dropped", async () => {
+  const h = createHarness();
+  const cookie = await h.ownerCookie();
+  const barberId = await h.seedBarber(cookie);
+  const day = h.nextOpenDay(3);
+
+  mpDropCreateResponseAfterAccept = true;
+  const r1 = await h.call("client", "/api/mp/start", {
+    method: "POST",
+    body: { barber: barberId, service: "corte", day, start: 840, customer: "Paid Drop", phone: "3415550107", email: "pd@example.com", request_id: crypto.randomUUID() }
+  });
+  const j1 = await r1.json();
+  const order = [...mpOrders.values()][0];
+  order.status = "processed";
+  order.status_detail = "accredited";
+  order.total_paid_amount = "20000.00";
+  order.last_updated_date = new Date(Date.now() + 1000).toISOString();
+
+  const c = await (await h.call("client", "/api/mp/cancel", { method: "POST", body: { lookup: j1.lookup } })).json();
+  assert.equal(c.payment, "paid");
+  assert.equal(c.booking, "booked");
+  assert.equal(brevoDelivered.length, 1);
+});
+
+// 7. Review Finding #3: Brevo lost response -> reconcile, duplicate_parameter inside window, halt outside window
+await test("Finding 3A: Lost Brevo response reconciles via /v3/smtp/emails with only 1 POST", async () => {
+  const h = createHarness();
+  const cookie = await h.ownerCookie();
+  const barberId = await h.seedBarber(cookie);
+  const day = h.nextOpenDay(3);
+
+  const s = await (await h.call("client", "/api/mp/start", {
+    method: "POST",
+    body: { barber: barberId, service: "corte", day, start: 660, customer: "Ambig A", phone: "3415550108", email: "amba@example.com", request_id: crypto.randomUUID() }
+  })).json();
+  const oid = [...mpOrders.keys()][0];
+  mpOrders.get(oid).status = "processed";
+  mpOrders.get(oid).status_detail = "accredited";
+  mpOrders.get(oid).total_paid_amount = "20000.00";
+  mpOrders.get(oid).last_updated_date = new Date(Date.now() + 1000).toISOString();
+
+  brevoAcceptThenDrop = true;
+  await h.sendMPWebhook(oid);
+
+  const m1 = h.storage.db.prepare("SELECT state, idempotency_key, ambiguous_since FROM booking_emails WHERE appointment=?").get(s.reference);
+  assert.equal(m1.state, "ambiguous");
+  assert.ok(m1.idempotency_key);
+  assert.ok(m1.ambiguous_since > 0);
+  assert.equal(brevoPostCalls.length, 1);
+
+  h.storage.db.prepare("UPDATE booking_emails SET next_retry=? WHERE appointment=?").run(Date.now() - 1000, s.reference);
+  await h.doObj.alarm();
+  await h.ctx.flush();
+
+  const m2 = h.storage.db.prepare("SELECT state, message_id FROM booking_emails WHERE appointment=?").get(s.reference);
+  assert.equal(m2.state, "sent");
+  assert.ok(m2.message_id);
+  assert.equal(brevoPostCalls.length, 1, "Must not send a second POST when reconciliation finds the email");
+  assert.equal(brevoDelivered.length, 1);
+  assert.ok(brevoSearchCalls >= 1);
+});
+
+await test("Finding 3B: Lost Brevo response inside 25m window reuses same idempotencyKey and handles duplicate_parameter", async () => {
+  const h = createHarness();
+  const cookie = await h.ownerCookie();
+  const barberId = await h.seedBarber(cookie);
+  const day = h.nextOpenDay(3);
+
+  const s = await (await h.call("client", "/api/mp/start", {
+    method: "POST",
+    body: { barber: barberId, service: "corte", day, start: 720, customer: "Ambig B", phone: "3415550109", email: "ambb@example.com", request_id: crypto.randomUUID() }
+  })).json();
+  const oid = [...mpOrders.keys()][0];
+  mpOrders.get(oid).status = "processed";
+  mpOrders.get(oid).status_detail = "accredited";
+  mpOrders.get(oid).total_paid_amount = "20000.00";
+  mpOrders.get(oid).last_updated_date = new Date(Date.now() + 1000).toISOString();
+
+  brevoAcceptThenDrop = true;
+  brevoHideFromLogs = true;
+  await h.sendMPWebhook(oid);
+  assert.equal(brevoPostCalls.length, 1);
+  const key1 = brevoPostCalls[0].headers.idempotencyKey;
+
+  h.storage.db.prepare("UPDATE booking_emails SET next_retry=? WHERE appointment=?").run(Date.now() - 1000, s.reference);
+  await h.doObj.alarm();
+  await h.ctx.flush();
+
+  assert.equal(brevoPostCalls.length, 2);
+  assert.equal(brevoPostCalls[1].headers.idempotencyKey, key1, "Retry inside window must reuse exact same idempotencyKey");
+  assert.equal(brevoDelivered.length, 1, "Brevo duplicate_parameter must prevent second email");
+  const m2 = h.storage.db.prepare("SELECT state FROM booking_emails WHERE appointment=?").get(s.reference);
+  assert.equal(m2.state, "sent");
+});
+
+await test("Finding 3C: Lost Brevo response outside 25m window NEVER resends POST and halts safely", async () => {
+  const h = createHarness();
+  const cookie = await h.ownerCookie();
+  const barberId = await h.seedBarber(cookie);
+  const day = h.nextOpenDay(3);
+
+  const s = await (await h.call("client", "/api/mp/start", {
+    method: "POST",
+    body: { barber: barberId, service: "corte", day, start: 780, customer: "Ambig C", phone: "3415550110", email: "ambc@example.com", request_id: crypto.randomUUID() }
+  })).json();
+  const oid = [...mpOrders.keys()][0];
+  mpOrders.get(oid).status = "processed";
+  mpOrders.get(oid).status_detail = "accredited";
+  mpOrders.get(oid).total_paid_amount = "20000.00";
+  mpOrders.get(oid).last_updated_date = new Date(Date.now() + 1000).toISOString();
+
+  brevoAcceptThenDrop = true;
+  brevoHideFromLogs = true;
+  await h.sendMPWebhook(oid);
+  assert.equal(brevoPostCalls.length, 1);
+
+  // Move idem_started_at outside the 25-min safe deduplication window
+  const oldTs = Date.now() - (BREVO_IDEMPOTENCY_WINDOW_MS + 60000);
+  h.storage.db.prepare("UPDATE booking_emails SET idem_started_at=?, ambiguous_since=?, next_retry=? WHERE appointment=?").run(oldTs, oldTs, Date.now() - 1000, s.reference);
+
+  await h.doObj.alarm();
+  await h.ctx.flush();
+  assert.equal(brevoPostCalls.length, 1, "Must NEVER send a second POST outside deduplication window");
+  const mMid = h.storage.db.prepare("SELECT state, next_retry FROM booking_emails WHERE appointment=?").get(s.reference);
+  assert.equal(mMid.state, "ambiguous");
+  assert.ok(mMid.next_retry > 0);
+
+  // Advance past 2h read-only reconciliation cap -> halts cleanly
+  const veryOldTs = Date.now() - 3 * 3600000;
+  h.storage.db.prepare("UPDATE booking_emails SET idem_started_at=?, ambiguous_since=?, next_retry=? WHERE appointment=?").run(veryOldTs, veryOldTs, Date.now() - 1000, s.reference);
+  await h.doObj.alarm();
+  await h.ctx.flush();
+  assert.equal(brevoPostCalls.length, 1, "Still must NEVER resend POST after halting");
+  const mEnd = h.storage.db.prepare("SELECT state, next_retry FROM booking_emails WHERE appointment=?").get(s.reference);
+  assert.equal(mEnd.state, "ambiguous_halted");
+  assert.equal(mEnd.next_retry, 0);
+  assert.equal(h.storage.db.prepare("SELECT status FROM appointments WHERE id=?").get(s.reference).status, "booked");
+  const st = await (await h.call("client", "/api/mp/status", { method: "POST", body: { lookup: s.lookup } })).json();
+  assert.equal(st.email_sent, false);
+});
+
+// 8. Regressions: rejected attempt + failed order, cancel denied when processing, concurrency, 503 retry, local booking
+await test("Regression: rejected attempt keeps order open; failed order frees slot and sends no email", async () => {
+  const h = createHarness();
+  const cookie = await h.ownerCookie();
+  const barberId = await h.seedBarber(cookie);
+  const day = h.nextOpenDay(3);
+
+  const started = await (await h.call("client", "/api/mp/start", {
+    method: "POST",
+    body: { barber: barberId, service: "corte", day, start: 900, customer: "Rechazo", phone: "3415550111", email: "rechazo@example.com", request_id: crypto.randomUUID() }
+  })).json();
+  const order = [...mpOrders.values()][0];
+  order.transactions.payments.push({ status: "rejected", status_detail: "insufficient_amount" });
+  order.last_updated_date = new Date(Date.now() + 500).toISOString();
+  const st1 = await (await h.call("client", "/api/mp/status", { method: "POST", body: { lookup: started.lookup } })).json();
+  assert.equal(st1.payment, "checkout");
+  assert.equal(st1.attempt_rejected, true);
+  assert.equal(st1.detail, "attempt_insufficient_amount");
+
+  order.status = "failed";
+  order.status_detail = "rejected_by_issuer";
+  order.last_updated_date = new Date(Date.now() + 2500).toISOString();
+  h.storage.db.prepare("UPDATE mp_orders SET last_checked=0 WHERE appointment=?").run(started.reference);
+  const st2 = await (await h.call("client", "/api/mp/status", { method: "POST", body: { lookup: started.lookup } })).json();
+  assert.equal(st2.payment, "failed");
+  assert.equal(st2.booking, "cancelled");
+  assert.equal(brevoDelivered.length, 0);
+});
+
+await test("Regression: processing order denies cancel and stays protected from premature expire()", async () => {
+  const h = createHarness();
+  const cookie = await h.ownerCookie();
+  const barberId = await h.seedBarber(cookie);
+  const day = h.nextOpenDay(3);
+
+  const started = await (await h.call("client", "/api/mp/start", {
+    method: "POST",
+    body: { barber: barberId, service: "corte", day, start: 960, customer: "Proc", phone: "3415550112", email: "proc@example.com", request_id: crypto.randomUUID() }
+  })).json();
+  const orderId = [...mpOrders.keys()][0];
+  mpOrders.get(orderId).status = "processing";
+  mpOrders.get(orderId).status_detail = "in_process";
+
+  const denied = await (await h.call("client", "/api/mp/cancel", { method: "POST", body: { lookup: started.lookup } })).json();
+  assert.equal(denied.cancel_denied, true);
+  assert.equal(denied.payment, "processing");
+  assert.equal(denied.booking, "pending");
+
+  h.storage.db.prepare("UPDATE appointments SET expires=? WHERE id=?").run(Date.now() - 60000, started.reference);
+  assert.equal(h.doObj.expire(), 0);
+});
+
+await test("Regression: concurrent bookings prevent overlap; request_id is idempotent", async () => {
+  const h = createHarness();
+  const cookie = await h.ownerCookie();
+  const barberId = await h.seedBarber(cookie);
+  const day = h.nextOpenDay(3);
+
+  const [r1, r2] = await Promise.all([
+    h.call("client", "/api/mp/start", { method: "POST", ip: "198.51.100.10", body: { barber: barberId, service: "corte", day, start: 1020, customer: "Uno", phone: "3415550113", email: "u1@example.com", request_id: crypto.randomUUID() } }),
+    h.call("client", "/api/mp/start", { method: "POST", ip: "198.51.100.11", body: { barber: barberId, service: "corte", day, start: 1020, customer: "Dos", phone: "3415550114", email: "u2@example.com", request_id: crypto.randomUUID() } })
+  ]);
+  assert.deepEqual([r1.status, r2.status].sort(), [201, 409]);
+  assert.equal(mpOrders.size, 1);
+
+  const idem = crypto.randomUUID();
+  const d1 = await (await h.call("client", "/api/mp/start", { method: "POST", ip: "198.51.100.12", body: { barber: barberId, service: "corte", day, start: 660, customer: "Idem", phone: "3415550115", email: "idem@example.com", request_id: idem } })).json();
+  const d2 = await (await h.call("client", "/api/mp/start", { method: "POST", ip: "198.51.100.12", body: { barber: barberId, service: "corte", day, start: 660, customer: "Idem", phone: "3415550115", email: "idem@example.com", request_id: idem } })).json();
+  assert.equal(d1.reference, d2.reference);
+  assert.equal(mpOrders.size, 2);
+});
+
+await test("Regression: closed tab reconciles via alarm(); definite Brevo 503 retries cleanly", async () => {
+  brevoStatus = 503;
+  const h = createHarness();
+  const cookie = await h.ownerCookie();
+  const barberId = await h.seedBarber(cookie);
+  const day = h.nextOpenDay(3);
+
+  const s = await (await h.call("client", "/api/mp/start", {
+    method: "POST",
+    body: { barber: barberId, service: "combo", day, start: 660, customer: "Retry", phone: "3415550116", email: "retry@example.com", request_id: crypto.randomUUID() }
+  })).json();
+  const oid = [...mpOrders.keys()][0];
+  mpOrders.get(oid).status = "processed";
+  mpOrders.get(oid).status_detail = "accredited";
+  mpOrders.get(oid).total_paid_amount = "28000.00";
+  mpOrders.get(oid).last_updated_date = new Date(Date.now() + 1000).toISOString();
+
+  h.storage.db.prepare("UPDATE mp_orders SET next_check=? WHERE appointment=?").run(Date.now() - 1000, s.reference);
+  await h.doObj.alarm();
+  await h.ctx.flush();
+
+  assert.equal(h.storage.db.prepare("SELECT status FROM appointments WHERE id=?").get(s.reference).status, "booked");
+  assert.equal(h.storage.db.prepare("SELECT state FROM booking_emails WHERE appointment=?").get(s.reference).state, "failed");
+  assert.equal(brevoDelivered.length, 0);
+
+  brevoStatus = 201;
+  h.storage.db.prepare("UPDATE booking_emails SET next_retry=? WHERE appointment=?").run(Date.now() - 1000, s.reference);
+  await h.doObj.alarm();
+  await h.ctx.flush();
+  assert.equal(h.storage.db.prepare("SELECT state FROM booking_emails WHERE appointment=?").get(s.reference).state, "sent");
+  assert.equal(brevoDelivered.length, 1);
+});
+
+await test("Regression: local booking expires normally, sends email only on confirm, serves /api/booking", async () => {
+  const h = createHarness();
+  const cookie = await h.ownerCookie();
+  const barberId = await h.seedBarber(cookie);
+  const day = h.nextOpenDay(3);
+
+  const expReq = await (await h.call("client", "/api/request", {
+    method: "POST",
+    body: { barber: barberId, service: "corte", day, start: 600, customer: "Local Exp", phone: "3415550117", email: "le@example.com", request_id: crypto.randomUUID() }
+  })).json();
+  h.storage.db.prepare("UPDATE appointments SET expires=? WHERE id=?").run(Date.now() - 1000, expReq.reference);
+  assert.equal(h.doObj.expire(), 1, "Local pending request without MP order must expire normally");
+
+  const req = await (await h.call("client", "/api/request", {
+    method: "POST",
+    body: { barber: barberId, service: "taper", day, start: 660, customer: "Local Ok", phone: "3415550118", email: "lo@example.com", request_id: crypto.randomUUID() }
+  })).json();
+  assert.equal(brevoDelivered.length, 0);
+
+  const confirmRes = await h.call("owner", "/api/appointment", {
+    method: "POST",
+    cookie,
+    body: { id: req.reference, version: 1, action: "state", status: "booked" }
+  });
+  assert.equal(confirmRes.status, 200);
+  assert.equal(brevoDelivered.length, 1);
+  assertEmailHasNoPrices(brevoPostCalls[0]);
+
+  const view = await (await h.call("client", "/api/booking", { method: "POST", body: { lookup: req.lookup } })).json();
+  assert.equal(view.payment, "local_confirmed");
+  assert.equal(view.email_sent, true);
+  assert.equal((await h.call("client", `/api/calendar.ics?turno=${req.lookup}`)).status, 200);
+});
+
+await test("Regression: in-flight creating order (<20s) blocks immediate cancel and recovers with same request_id", async () => {
+  const h = createHarness();
+  const cookie = await h.ownerCookie();
+  const barberId = await h.seedBarber(cookie);
+  const day = h.nextOpenDay(3);
+  const idemId = crypto.randomUUID();
+
+  mpForceNetworkError = true;
+  const r1 = await h.call("client", "/api/mp/start", {
+    method: "POST",
+    body: { barber: barberId, service: "corte", day, start: 660, customer: "InFlight", phone: "3415550119", email: "if@example.com", request_id: idemId }
+  });
+  assert.equal(r1.status, 202);
+  const j1 = await r1.json();
+  assert.equal(j1.payment, "creating");
+
+  mpForceNetworkError = false;
+  const c1 = await h.call("client", "/api/mp/cancel", { method: "POST", body: { lookup: j1.lookup } });
+  assert.equal(c1.status, 409, "Recent creating order must return 409 to avoid racing initial POST");
+
+  const r2 = await h.call("client", "/api/mp/start", {
+    method: "POST",
+    body: { barber: barberId, service: "corte", day, start: 660, customer: "InFlight", phone: "3415550119", email: "if@example.com", request_id: idemId }
+  });
+  assert.equal(r2.status, 201);
+  assert.equal((await r2.json()).reference, j1.reference);
+  assert.equal(mpOrders.size, 1);
+});
+
+console.log(`\nALL ${results.length} BACKEND TESTS PASSED!`);

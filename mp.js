@@ -73,3 +73,17 @@ export function inspectOrderPayments(order){
  if(st==="failed"||st==="rejected")return {hasPayments,attemptRejected:true,attemptDetail:safeToken(last?.status_detail||"rejected")};
  return {hasPayments,attemptRejected:false,attemptDetail:""};
 }
+export const toRFC3339=ms=>new Date(ms).toISOString().replace(/\.\d{3}Z$/,"Z");
+export async function searchOrderByReference(config,apptId,createdMs){
+ const ref="santino_"+apptId;
+ const now=Date.now();
+ const begin=toRFC3339(Math.min(createdMs||now,now)-86400000);
+ const buildPath=endMs=>`/v1/orders?begin_date=${encodeURIComponent(begin)}&end_date=${encodeURIComponent(toRFC3339(endMs))}&external_reference=${encodeURIComponent(ref)}&offset=0&limit=10`;
+ let res=await mpFetch(config,buildPath(now+60000));
+ if(!res.ok&&res.status===400)res=await mpFetch(config,buildPath(now));
+ if(!res.ok)return {ok:false,status:res.status,matches:[]};
+ const list=Array.isArray(res.value?.data)?res.value.data:Array.isArray(res.value?.results)?res.value.results:[];
+ const matches=list.filter(o=>String(o?.external_reference||"")===ref);
+ return {ok:true,status:res.status,matches};
+}
+
