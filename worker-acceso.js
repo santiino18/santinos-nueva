@@ -1,4 +1,7 @@
 import ownerHTML from "./dueno-horarios.html";
+import ownerReviewsHTML from "./owner-reviews.html";
+import {eligibleReviewAppointment,reviewRequest} from "./reviews.js";
+export {SantinoReviews} from "./reviews.js";
 import {mpConfig,mpModeId,emailOK,orderIdOK,checkoutURL,orderBody,mpFetch,validWebhook,verifiedOrder,providerPaid,amountCents,shortCode,inspectOrderPayments,searchOrderByReference} from "./mp-prueba.js";
 import {brevoConfig,safeHttpsOrigin,calendarData,buildConfirmationEmail,sendBrevoEmail,CONFIRMATION_SUBJECT,BREVO_IDEMPOTENCY_WINDOW_MS,reconcileBrevoEmail} from "./email.js";
 import {insight,canTopic,serviceProfile} from "./insights.js";
@@ -102,9 +105,13 @@ async function derive(pass,salt){
  return salt+":"+hex(input);
 }
 async function proof(secret,raw){const key=await crypto.subtle.importKey("raw",enc.encode(secret),{name:"HMAC",hash:"SHA-256"},false,["sign"]);return hex(await crypto.subtle.sign("HMAC",key,enc.encode("santino-nueva:"+raw)))}
+const ownerPage=ownerHTML.replace(
+    'if(isOwner&&t.status==="done")return locked||paid||["refunded","charged_back"].includes(t.mp_state)?check:action(t.paid?"Editar cobro":"Registrar cobro",t.id,"paid",t.version,"shine");',
+    'if(isOwner&&t.status==="done")return (locked||paid||["refunded","charged_back"].includes(t.mp_state)?check:action(t.paid?"Editar cobro":"Registrar cobro",t.id,"paid",t.version,"shine"))+(t.mp_mode!=="test"?\'<button type="button" class="btn small" data-review-link="\'+E(t.id)+\'">Enlace de opinión</button>\':"");'
+  ).replace('</section><footer class="barfooter">',ownerReviewsHTML+'</section><footer class="barfooter">');
 export default {fetch(req,env){
   if(!validSecret(env.OWNER_PASSWORD))return error("El dueño todavía no habilitó la agenda.",503);
-  return serve(req,env,"owner",ownerHTML);
+  return serve(req,env,"owner",ownerPage);
 }};
 export class NuevaAgenda {
   constructor(ctx,env){
@@ -894,6 +901,26 @@ export class NuevaAgenda {
       const u=new URL(req.url),path=u.pathname,site=req.headers.get(scopeHeader);
       if(!allowedRoute(site,path,req.method))return error("Esta función no pertenece a este sitio.",403);
       if(!validSecret(this.env.OWNER_PASSWORD))return error("La agenda está bloqueada.",503);
+      if(path.startsWith("/api/reviews/")){
+        if(site!=="owner"||(await this.session(req))?.role!=="owner")return error("Iniciá sesión como dueño.",401);
+        if(path==="/api/reviews/owner"&&req.method==="GET")return reviewRequest(this.env,"/all?page="+encodeURIComponent(u.searchParams.get("page")||"1"));
+        if(req.method!=="POST")return error("Ruta no disponible.",404);
+        const raw=await req.text();if(raw.length>4000)return error("Solicitud demasiado grande.",413);
+        let p;try{p=JSON.parse(raw)}catch{return error("Datos incorrectos.")}
+        if(!p||typeof p!=="object"||Array.isArray(p))return error("Datos incorrectos.");
+        if(path==="/api/reviews/moderate")return reviewRequest(this.env,"/moderate",{id:p.id,action:p.action,reason:p.reason});
+        if(path==="/api/reviews/issue"){
+          if(!uuid(p.id)||p.confirmedReal!==true)return error("Confirmá que el turno fue real y realizado.");
+          const t=this.row("SELECT id,status,day,start,duration FROM appointments WHERE id=?",p.id);
+          if(!eligibleReviewAppointment(t,this.mpInfo(p.id)))return error("Solo los turnos reales ya realizados permiten una opinión.",403);
+          const response=await reviewRequest(this.env,"/issue",{appointment:p.id});
+          if(!response.ok)return response;
+          const v=await response.json();
+          const link="https://santinos-nueva-clientes.s15472173.workers.dev/#opinar="+v.token;
+          return json({ok:true,link,expires:v.expires},201);
+        }
+        return error("Ruta no disponible.",404);
+      }
       if(this.expire())this.broadcast();
       if(path==="/api/mp/webhook"&&site==="owner")return await this.webhookMP(req);
       if(path==="/api/calendar.ics"&&req.method==="GET")return await this.calendarICS(req,u);
