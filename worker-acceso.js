@@ -6,6 +6,8 @@ import {mpConfig,mpModeId,emailOK,orderIdOK,checkoutURL,orderBody,mpFetch,validW
 import {brevoConfig,safeHttpsOrigin,calendarData,buildConfirmationEmail,sendBrevoEmail,CONFIRMATION_SUBJECT,BREVO_IDEMPOTENCY_WINDOW_MS,reconcileBrevoEmail} from "./email.js";
 import {insight,canTopic,serviceProfile} from "./insights.js";
 import {serve,allowedRoute,scopeHeader} from "./routing.js";
+// Per-instance admission limits; durable tables remain the source of truth across restarts.
+const MP_START_LIMIT=8,MAIL_CONCURRENCY=3,MAIL_DRAIN_LIMIT=12;
 const LIVE_APPT="NOT EXISTS (SELECT 1 FROM mp_orders m WHERE m.appointment=appointments.id AND m.mode='test')";
 
 const services = Object.freeze([
@@ -116,10 +118,12 @@ export default {fetch(req,env){
 export class NuevaAgenda {
   constructor(ctx,env){
     this.ctx=ctx;this.env=env;this.sql=ctx.storage.sql;
+    this.mpStarting=new Set();this.mpStartSlots=0;this.mpChecks=new Map();this.mailDrain=null;this.mailWakePending=false;
     this.sql.exec("CREATE TABLE IF NOT EXISTS staff(id TEXT PRIMARY KEY,name TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1,verifier TEXT,commission INTEGER NOT NULL DEFAULT 50,days TEXT NOT NULL DEFAULT '2,3,4,5,6',opening INTEGER NOT NULL DEFAULT 600,closing INTEGER NOT NULL DEFAULT 1140,sat_opening INTEGER NOT NULL DEFAULT 570,saturday INTEGER NOT NULL DEFAULT 1110)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,role TEXT NOT NULL,staff TEXT,proof TEXT NOT NULL,expires INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS appointments(id TEXT PRIMARY KEY,barber TEXT NOT NULL,service TEXT NOT NULL,service_name TEXT NOT NULL,price INTEGER NOT NULL,duration INTEGER NOT NULL,day TEXT NOT NULL,start INTEGER NOT NULL,customer TEXT NOT NULL,phone TEXT NOT NULL,status TEXT NOT NULL,version INTEGER NOT NULL DEFAULT 1,expires INTEGER NOT NULL DEFAULT 0,paid INTEGER NOT NULL DEFAULT 0,created INTEGER NOT NULL,commission INTEGER NOT NULL)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS appointment_slot ON appointments(barber,day,start,status)");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS appointment_expiry ON appointments(expires) WHERE status='pending' AND expires>0");
     this.sql.exec("CREATE TABLE IF NOT EXISTS rate(k TEXT PRIMARY KEY,hits INTEGER NOT NULL,expires INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS ai_daily(k TEXT PRIMARY KEY, hits INTEGER NOT NULL, day TEXT NOT NULL)");
     // Additive schema changes; existing agenda and identities survive an update.
@@ -302,6 +306,11 @@ export class NuevaAgenda {
     const cfg=mpConfig(this.env);
     if(!cfg)return error("Mercado Pago todavía no está habilitado. Podés solicitar tu turno por WhatsApp.",503);
     if(!uuid(p.request_id)||!emailOK(p.email))return error("Ingresá un correo válido para el pago y volvé a intentar.");
+    if(this.mpStartSlots>=MP_START_LIMIT)return json({error:"Estamos procesando otros pagos. Volvé a intentar en unos segundos; no creamos una nueva reserva."},503,{"Retry-After":"2"});
+    this.mpStartSlots++;
+    try{return await this.startMPAdmitted(req,p,cfg)}finally{this.mpStartSlots--}
+  }
+  async startMPAdmitted(req,p,cfg){
     if(!await this.permit(req,"mp-start",5,900000))return error("Demasiadas solicitudes de pago. Probá en unos minutos.",429);
     const email=p.email.trim().toLowerCase(),emailHash=await hash(email),origin=new URL(req.url).origin;
     const created=await this.create(p,null,{emailHash,mode:cfg.mode,origin,lookup:token(),payerEmail:email},origin).json();
@@ -309,7 +318,18 @@ export class NuevaAgenda {
     const t=this.row("SELECT * FROM appointments WHERE id=?",created.reference),m=this.mpInfo(t.id);
     if(!m||m.email_hash!==emailHash||m.mode!==cfg.mode||m.origin!==origin)return error("La solicitud de pago no coincide.",409);
     if(m.order_id||m.state!=="creating")return json(this.mpView(m,t,true),200);
+    const inProgress=()=>json({...this.mpView(this.mpInfo(t.id),this.row("SELECT * FROM appointments WHERE id=?",t.id)),message:"Estamos verificando la creación de tu pago. No hace falta iniciar otra solicitud."},202);
+    // Claim synchronously before the first await/provider request. A durable marker makes a
+    // retry after isolate restart a recovery (never another supposedly first attempt).
+    if(this.mpStarting.has(t.id)||this.mpChecks.has(t.id)||(m.provider_detail==="creacion_en_curso"&&Date.now()-m.last_checked<20000))return inProgress();
+    this.mpStarting.add(t.id);
+    try{
     const hadPriorAttempt=m.last_checked>0||m.provider_detail==="creacion_ambigua";
+    const claimedAt=Date.now();
+    if(!hadPriorAttempt){
+      this.run("UPDATE mp_orders SET provider_detail='creacion_en_curso',last_checked=?,next_check=? WHERE appointment=? AND state='creating' AND order_id IS NULL",claimedAt,claimedAt+30000,t.id);
+      await this.scheduleMP();
+    }
     if(hadPriorAttempt){
       const recov=await this.recoverCreatingOrder(t,m,cfg,{allowIdempotentSeal:true,ignoreInFlight:true});
       if(recov.ok&&recov.orderId){
@@ -328,14 +348,23 @@ export class NuevaAgenda {
       return json({...this.mpView(this.mpInfo(t.id),this.row("SELECT * FROM appointments WHERE id=?",t.id)),message:"No pudimos comprobar la creación. Volvé a intentar con los mismos datos; no se hará una segunda order."},202);
     }
     const result=await mpFetch(cfg,"/v1/orders",{method:"POST",body:orderBody(t,m,email,origin),key:t.id});
+    const observed=this.mpInfo(t.id);
+    if(observed&&(observed.order_id||observed.state!=="creating")){
+      if(result.ok&&observed.order_id&&result.value?.id&&observed.order_id!==result.value.id)return error("Order inconsistente. Consultá al local.",409);
+      await this.scheduleMP();
+      return json(this.mpView(observed,this.row("SELECT * FROM appointments WHERE id=?",t.id),true),200);
+    }
     if(!result.ok){
       // Only a definite 4xx rejection on the very first attempt can cancel immediately.
       if([400,401,403,422].includes(result.status)){
-        this.ctx.storage.transactionSync(()=>{
+        const rejected=this.ctx.storage.transactionSync(()=>{
           const current=this.mpInfo(t.id);
-          if(current?.state==="creating"&&!current.order_id){this.run("UPDATE mp_orders SET state='failed',provider_status='rejected',payer_email='',review=0,next_check=0 WHERE appointment=?",t.id);this.run("UPDATE appointments SET status='cancelled',expires=0,version=version+1 WHERE id=? AND status='pending'",t.id)}
-        });this.broadcast();
+          if(current?.state==="creating"&&!current.order_id&&current.provider_detail==="creacion_en_curso"&&current.last_checked===claimedAt){
+            this.run("UPDATE mp_orders SET state='failed',provider_status='rejected',payer_email='',review=0,next_check=0 WHERE appointment=?",t.id);this.run("UPDATE appointments SET status='cancelled',expires=0,version=version+1 WHERE id=? AND status='pending'",t.id);return true;
+          }return false;
+        });if(rejected)this.broadcast();
         await this.scheduleMP();
+        if(!rejected)return json(this.mpView(this.mpInfo(t.id),this.row("SELECT * FROM appointments WHERE id=?",t.id),true),200);
         return error("Mercado Pago no pudo crear el pago. No se realizó un cobro. Elegí otro horario o contactá al local.",422);
       }
       const now=Date.now();
@@ -351,13 +380,63 @@ export class NuevaAgenda {
     }
     const current=this.mpInfo(t.id);
     if(current.order_id&&current.order_id!==order.id)return error("Order inconsistente. Consultá al local.",409);
-    this.run("UPDATE mp_orders SET order_id=?,checkout_url=?,payer_email='',state=CASE WHEN state='creating' THEN 'checkout' ELSE state END,provider_status=?,next_check=CASE WHEN next_check=0 THEN ? ELSE next_check END WHERE appointment=?",order.id,link,order.status||"created",Date.now()+45000,t.id);
+    if(current.state!=="creating"||current.order_id){
+      // An authenticated webhook may already have confirmed this exact order.
+      await this.scheduleMP();return json(this.mpView(current,this.row("SELECT * FROM appointments WHERE id=?",t.id),true),200);
+    }
+    this.run("UPDATE mp_orders SET order_id=?,checkout_url=?,payer_email='',state='checkout',provider_status=?,provider_detail='',last_checked=0,next_check=? WHERE appointment=? AND state='creating'",order.id,link,order.status||"created",Date.now()+45000,t.id);
     await this.scheduleMP();
     return json(this.mpView(this.mpInfo(t.id),this.row("SELECT * FROM appointments WHERE id=?",t.id),true),201);
+    }finally{this.mpStarting.delete(t.id)}
   }
-  dispatchInBackground(apptId){
-    const task=this.dispatchEmail(apptId).catch(()=>console.warn("santino-email","background_error"));
+  dispatchInBackground(_apptId){
+    // Enqueue is already committed with the booking. One coalesced background drain starts
+    // immediately; it never blocks payment/booking HTTP responses on Brevo.
+    if(this.mailDrain)this.mailWakePending=true;
+    this.kickMailQueue();
+  }
+  kickMailQueue(){
+    if(this.mailDrain)return this.mailDrain;
+    const task=Promise.resolve().then(()=>this.drainMailQueue())
+      .catch(()=>console.warn("santino-email","queue_error"))
+      .finally(()=>{
+        this.mailDrain=null;
+        if(this.mailWakePending){this.mailWakePending=false;this.kickMailQueue();}
+      });
+    this.mailDrain=task;
     if(this.ctx.waitUntil)this.ctx.waitUntil(task);
+    return task;
+  }
+  async drainMailQueue(){
+    // A pending alarm survives a restart between claim and external response.
+    await this.scheduleMP();
+    let processed=0;
+    try{
+      while(processed<MAIL_DRAIN_LIMIT){
+        const now=Date.now();
+        // Formerly these rows could remain perpetually due after a cancellation or completion.
+        this.run("UPDATE booking_emails SET state=CASE WHEN state='ambiguous' THEN 'ambiguous_halted' ELSE 'permanent_error' END,last_error='turno_no_confirmado',next_retry=0,updated_at=? WHERE next_retry>0 AND state IN ('queued','failed','ambiguous') AND (recipient='' OR NOT EXISTS (SELECT 1 FROM appointments t WHERE t.id=booking_emails.appointment AND t.status='booked') OR EXISTS (SELECT 1 FROM mp_orders m WHERE m.appointment=booking_emails.appointment AND m.mode='test'))",now);
+        // A stale sending claim is ambiguous; never discard its key or resend blindly.
+        this.run("UPDATE booking_emails SET state='ambiguous',ambiguous_since=CASE WHEN ambiguous_since>0 THEN ambiguous_since ELSE COALESCE(NULLIF(idem_started_at,0),updated_at) END WHERE state='sending' AND updated_at<=? AND next_retry>0 AND next_retry<=?",now-60000,now);
+        this.run("UPDATE booking_emails SET state='ambiguous_halted',last_error='turno_no_confirmado',next_retry=0,updated_at=? WHERE next_retry>0 AND state='ambiguous' AND (recipient='' OR NOT EXISTS (SELECT 1 FROM appointments t WHERE t.id=booking_emails.appointment AND t.status='booked') OR EXISTS (SELECT 1 FROM mp_orders m WHERE m.appointment=booking_emails.appointment AND m.mode='test'))",now);
+        this.run("UPDATE booking_emails SET next_retry=0 WHERE state='failed' AND attempts>=6 AND next_retry>0");
+        if(!brevoConfig(this.env)){
+          // One bounded operation, not one provider/config check per queued email.
+          this.run("UPDATE booking_emails SET last_error='config_pendiente',next_retry=?,updated_at=? WHERE next_retry>0 AND next_retry<=? AND state IN ('queued','failed','ambiguous')",now+300000,now,now);
+          break;
+        }
+        const due=this.rows("SELECT appointment FROM booking_emails WHERE next_retry>0 AND next_retry<=? AND state IN ('queued','failed','ambiguous') ORDER BY next_retry,appointment LIMIT ?",now,Math.min(MAIL_CONCURRENCY,MAIL_DRAIN_LIMIT-processed));
+        if(!due.length)break;
+        processed+=due.length;
+        await Promise.allSettled(due.map(async row=>{
+          try{await this.dispatchEmail(row.appointment)}
+          catch{
+            // Preserve existing in-flight idempotency state; retry later rather than spin.
+            this.run("UPDATE booking_emails SET next_retry=? WHERE appointment=? AND next_retry>0 AND next_retry<=? AND state IN ('queued','failed','ambiguous')",Date.now()+60000,row.appointment,Date.now());
+          }
+        }));
+      }
+    }finally{await this.scheduleMP()}
   }
   async dispatchEmail(apptId){
     const now=Date.now();
@@ -463,6 +542,7 @@ export class NuevaAgenda {
   }
   async alarm(){
     if(this.expire())this.broadcast();
+    const mailTask=this.kickMailQueue();
     const cfg=mpConfig(this.env),now=Date.now();
     const due=this.rows("SELECT m.* FROM mp_orders m JOIN appointments t ON t.id=m.appointment WHERE m.review=0 AND m.state IN ('creating','checkout','processing') AND ((m.next_check>0 AND m.next_check<=?) OR (m.state IN ('creating','checkout') AND m.exp_handled=0 AND t.status='pending' AND t.expires>0 AND t.expires<=?)) ORDER BY CASE WHEN m.next_check>0 THEN m.next_check ELSE t.expires END LIMIT 10",now,now);
     for(const m of due){
@@ -479,12 +559,13 @@ export class NuevaAgenda {
         }
         continue;
       }
-      await this.reconcileOrExpireMP(m,cfg,now);
+      await this.pollPayment(m,cfg,now);
       const fresh=this.mpInfo(m.appointment);
       if(fresh&&fresh.review===0&&fresh.next_check>0&&fresh.next_check<=now)this.run("UPDATE mp_orders SET next_check=? WHERE appointment=?",now+60000,m.appointment);
     }
-    const dueEmails=this.rows("SELECT appointment FROM booking_emails WHERE next_retry>0 AND next_retry<=? AND (state IN ('queued','failed','ambiguous') OR (state='sending' AND updated_at<=?)) ORDER BY next_retry LIMIT 10",now,now-60000);
-    for(const row of dueEmails)await this.dispatchEmail(row.appointment);
+    await mailTask;
+    // Payment reconciliation may have enqueued new work while the first drain was ending.
+    await this.kickMailQueue();
     await this.scheduleMP();
   }
   async recoverCreatingOrder(t,m,cfg,{allowIdempotentSeal=false,ignoreInFlight=false}={}){
@@ -526,6 +607,17 @@ export class NuevaAgenda {
     }
     // Never treat any 4xx (including 401/403) after an ambiguous creation as proof the order does not exist.
     return {ok:false,retry:true,status:postRes.status};
+  }
+  pollPayment(m,cfg,now=Date.now()){
+    if(this.mpChecks.has(m.appointment))return this.mpChecks.get(m.appointment);
+    if(this.mpStarting.has(m.appointment))return Promise.resolve({retry:true,inFlight:true});
+    const task=Promise.resolve().then(()=>{
+      const fresh=this.mpInfo(m.appointment);
+      if(!fresh||this.mpStarting.has(m.appointment))return {retry:true,inFlight:true};
+      return this.reconcileOrExpireMP(fresh,cfg,now);
+    }).finally(()=>this.mpChecks.delete(m.appointment));
+    this.mpChecks.set(m.appointment,task);
+    return task;
   }
   async reconcileOrExpireMP(m,cfg,now=Date.now()){
     const t=this.row("SELECT * FROM appointments WHERE id=?",m.appointment);
@@ -602,7 +694,7 @@ export class NuevaAgenda {
         }else if(current.state==="paid"&&["booked","done","absent"].includes(appt.status)){
           state="paid";captured=current.amount;review=0;
           const mail=this.mailInfo(t.id);
-          if(mail?.recipient&&mail.state==="queued")shouldSendEmail=true;
+          if(mail?.recipient&&mail.state==="queued"&&mail.next_retry>0&&mail.next_retry<=now)shouldSendEmail=true;
         }else if((appt.status==="pending"||appt.status==="expired")&&this.canConfirmAppointment(appt)){
           state="paid";captured=current.amount;review=0;
           this.run("UPDATE appointments SET status='booked',paid=?,expires=0,version=version+1 WHERE id=?",current.amount,t.id);
@@ -671,12 +763,12 @@ export class NuevaAgenda {
     const m=this.row("SELECT * FROM mp_orders WHERE lookup=?",p.lookup);
     if(!m)return error("No hay una solicitud de pago con esa referencia.",404);
     const cfg=mpConfig(this.env),now=Date.now();
-    if(cfg&&cfg.mode===m.mode&&now-m.last_checked>=1500&&!["paid","test_paid","refunded","charged_back","failed","cancelled","expired"].includes(m.state)){
+    if(cfg&&cfg.mode===m.mode&&!this.mpChecks.has(m.appointment)&&!this.mpStarting.has(m.appointment)&&now-m.last_checked>=1500&&!["paid","test_paid","refunded","charged_back","failed","cancelled","expired"].includes(m.state)){
       this.run("UPDATE mp_orders SET last_checked=? WHERE appointment=?",now,m.appointment);
-      await this.reconcileOrExpireMP(this.mpInfo(m.appointment),cfg,now);await this.scheduleMP();
+      await this.pollPayment(this.mpInfo(m.appointment),cfg,now);await this.scheduleMP();
     }else if(m.mode==="live"&&m.state==="paid"){
       const mail=this.mailInfo(m.appointment);
-      if(mail?.recipient&&(mail.state==="queued"||((mail.state==="failed"||mail.state==="ambiguous")&&mail.next_retry>0&&mail.next_retry<=now)))this.dispatchInBackground(m.appointment);
+      if(mail?.recipient&&mail.next_retry>0&&mail.next_retry<=now&&["queued","failed","ambiguous"].includes(mail.state))this.dispatchInBackground(m.appointment);
     }
     return json(this.mpView(this.mpInfo(m.appointment),this.row("SELECT * FROM appointments WHERE id=?",m.appointment),true));
   }
@@ -690,6 +782,7 @@ export class NuevaAgenda {
     if(["paid","test_paid","cancelled","failed","expired","refunded","charged_back","review"].includes(m.state))return json(this.mpView(m,t,true));
     const cfg=mpConfig(this.env);
     if(!cfg||cfg.mode!==m.mode)return error("Mercado Pago no está disponible en este momento.",503);
+    if(this.mpStarting.has(m.appointment))return error("Todavía estamos verificando la creación de la orden. Esperá unos segundos antes de cancelar.",409);
     let orderId=m.order_id;
     if(!orderId){
       const recov=await this.recoverCreatingOrder(t,m,cfg,{allowIdempotentSeal:true});
@@ -726,9 +819,9 @@ export class NuevaAgenda {
     const m=this.row("SELECT * FROM mp_orders WHERE lookup=?",p.lookup);
     if(m){
       const cfg=mpConfig(this.env),now=Date.now();
-      if(cfg&&cfg.mode===m.mode&&now-m.last_checked>=1500&&!["paid","test_paid","refunded","charged_back","failed","cancelled","expired"].includes(m.state)){
+      if(cfg&&cfg.mode===m.mode&&!this.mpChecks.has(m.appointment)&&!this.mpStarting.has(m.appointment)&&now-m.last_checked>=1500&&!["paid","test_paid","refunded","charged_back","failed","cancelled","expired"].includes(m.state)){
         this.run("UPDATE mp_orders SET last_checked=? WHERE appointment=?",now,m.appointment);
-        await this.reconcileOrExpireMP(this.mpInfo(m.appointment),cfg,now);await this.scheduleMP();
+        await this.pollPayment(this.mpInfo(m.appointment),cfg,now);await this.scheduleMP();
       }
       const fm=this.mpInfo(m.appointment),ft=this.row("SELECT * FROM appointments WHERE id=?",m.appointment);
       return json(this.mpView(fm,ft,true));
@@ -951,7 +1044,7 @@ export class NuevaAgenda {
         if(!uuid(p.id)||!await this.permit(req,"mp-owner-check",15,60000))return error("Referencia inválida o demasiadas consultas.",429);
         const m=this.mpInfo(p.id),cfg=mpConfig(this.env);
         if(!m||!cfg||cfg.mode!==m.mode)return error("No hay una order verificable en el entorno actual.",409);
-        const r=await this.reconcileOrExpireMP(m,cfg,Date.now());await this.scheduleMP();return r.retry?error("Mercado Pago no respondió. Probá más tarde.",503):json({ok:true});
+        const r=await this.pollPayment(m,cfg,Date.now());await this.scheduleMP();return r.retry?error("Mercado Pago no respondió. Probá más tarde.",503):json({ok:true});
       }
       if(path==="/api/logout"&&req.method==="POST"){let c=readCookie(req);if(c)this.run("DELETE FROM sessions WHERE token=?",await hash(c));return json({ok:true},200,{"Set-Cookie":authCookie("",0)})}
       if(path==="/api/dashboard"&&req.method==="GET"){
