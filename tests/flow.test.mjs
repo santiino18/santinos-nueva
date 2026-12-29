@@ -99,9 +99,34 @@ let brevoAcceptThen503 = false;
 let brevoHideFromLogs = false;
 let brevoSearchFail = false;
 
+const GOOGLE_URL_FIXTURE="https://script.google.com/macros/s/FIXTUREDEPLOYMENTID0000/exec",GOOGLE_SECRET_FIXTURE="fixture-google-signing-key-"+"x".repeat(32);
+const googleEnv=overrides=>({EMAIL_PROVIDER:"google_apps_script",GOOGLE_MAIL_WEBAPP_URL:GOOGLE_URL_FIXTURE,GOOGLE_MAIL_SHARED_SECRET:GOOGLE_SECRET_FIXTURE,...overrides});
+let googleMode="ok",googlePosts=[],googleDelivered=new Map(),googleRedirects=new Map();
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, init = {}) => {
   const u = String(url);
+  if(u===GOOGLE_URL_FIXTURE){
+    assert.equal(init.method,"POST");assert.equal(init.redirect,"manual");
+    const body=JSON.parse(init.body),v=JSON.parse(body.payload);
+    assert.equal(body.signature,crypto.createHmac("sha256",GOOGLE_SECRET_FIXTURE).update(body.payload).digest("hex"));
+    assert.match(v.id,/^[a-f0-9-]{36}$/i);assert.ok(Math.abs(Date.now()-v.ts)<30000);
+    assert.deepEqual(Object.keys(v),["id","ts","to","subject","html","text","name"]);assert.equal(v.name,"Santino’s Barbería");
+    googlePosts.push(v);
+    if(googleMode==="quota")return Response.json({ok:false,code:"quota_exceeded",retryable:true});
+    if(googleMode==="uncertain")return Response.json({ok:false,code:"send_uncertain",retryable:false});
+    if(googleMode==="wrong_id")return Response.json({ok:true,id:crypto.randomUUID()});
+    if(!googleDelivered.has(v.id))googleDelivered.set(v.id,v);
+    if(googleMode==="drop"){googleMode="ok";throw Error("Mock response dropped after acceptance");}
+    if(googleMode==="redirect"){
+      const url="https://script.googleusercontent.com/macros/echo?fixture="+v.id;
+      googleRedirects.set(url,v.id);return new Response(null,{status:302,headers:{Location:url}});
+    }
+    return Response.json({ok:true,id:v.id});
+  }
+  if(googleRedirects.has(u)){
+    assert.equal(init.method,"GET");assert.equal(init.body,undefined);assert.deepEqual(init.headers,{accept:"application/json"});
+    assert.equal(init.redirect,"error");return Response.json({ok:true,id:googleRedirects.get(u)});
+  }
   if (u.startsWith("https://api.mercadopago.com/")) {
     const parsed = new URL(u);
     const path = parsed.pathname + parsed.search;
@@ -364,6 +389,7 @@ async function test(name, fn) {
   brevoAcceptThen503 = false;
   brevoHideFromLogs = false;
   brevoSearchFail = false;
+  googleMode="ok";googlePosts=[];googleDelivered.clear();googleRedirects.clear();
   await fn();
   results.push(name);
   console.log(`PASS: ${name}`);
@@ -1306,6 +1332,77 @@ await test("Closures: approved payment still confirms an existing pending reserv
  assert.equal(l.status,"expired");assert.equal(l.day,closed);
  assert.equal(h.storage.db.prepare("SELECT state FROM mp_orders WHERE appointment=?").get(late.reference).state,"review");
  assert.equal(brevoDelivered.length,1);
+});
+
+async function googleBook(h,cookie,barber,start=600,email="google-fixture@example.com"){
+ const r=await h.call("owner","/api/book",{method:"POST",cookie,body:{barber,service:"corte",day:h.nextOpenDay(3),start,customer:"Fixture",phone:"3410000000",email,request_id:crypto.randomUUID()}});
+ assert.equal(r.status,201);return await r.json();
+}
+function dueMail(h,id){h.storage.db.prepare("UPDATE booking_emails SET next_retry=? WHERE appointment=?").run(Date.now()-1,id)}
+function mailRow(h,id){return h.storage.db.prepare("SELECT * FROM booking_emails WHERE appointment=?").get(id)}
+await test("Google adapter: selected provider sends through signed redirect, no Brevo, hides URL/secret",async()=>{
+ const h=createHarness(googleEnv()),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie);googleMode="redirect";
+ const pub=await (await h.call("client","/api/public")).json();assert.deepEqual(pub.email,{enabled:true,apiKey:true,senderEmail:true,provider:"google_apps_script"});
+ assert(!JSON.stringify(pub).includes(GOOGLE_URL_FIXTURE));assert(!JSON.stringify(pub).includes(GOOGLE_SECRET_FIXTURE));
+ const v=await googleBook(h,cookie,barber);const m=mailRow(h,v.reference);
+ assert.equal(m.state,"sent");assert.equal(m.provider,"google_apps_script");assert.equal(googlePosts.length,1);assert.equal(googleDelivered.size,1);
+ assert.equal(m.message_id,m.idempotency_key);assert.equal(googlePosts[0].id,m.idempotency_key);
+ assert.equal(brevoPostCalls.length,0);assert(googlePosts[0].html.includes("Consultar mi turno"));assert(googlePosts[0].text.includes("Consultar mi turno"));
+ const status=await (await h.call("client","/api/booking",{method:"POST",body:{lookup:v.lookup}})).json();assert.equal(status.email_sent,true);
+});
+await test("Google adapter: missing config does not fall back even if Brevo configured",async()=>{
+ const h=createHarness(googleEnv({GOOGLE_MAIL_SHARED_SECRET:""})),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie);
+ const pub=await (await h.call("client","/api/public")).json();assert.equal(pub.email.enabled,false);assert.equal(pub.email.provider,"google_apps_script");
+ const v=await googleBook(h,cookie,barber);const m=mailRow(h,v.reference);
+ assert.equal(m.state,"queued");assert.equal(m.attempts,0);assert.equal(m.provider,"");assert.equal(m.last_error,"config_pendiente");
+ assert.equal(brevoPostCalls.length,0);assert.equal(googlePosts.length,0);
+ Object.assign(h.env,googleEnv());dueMail(h,v.reference);await h.doObj.alarm();await h.ctx.flush();
+ assert.equal(mailRow(h,v.reference).state,"sent");assert.equal(googlePosts.length,1);
+});
+await test("Google adapter: lost response keeps same ID; provider switch pauses ambiguous original and never falls back",async()=>{
+ const h=createHarness(googleEnv()),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie);googleMode="drop";
+ const v=await googleBook(h,cookie,barber);const first=mailRow(h,v.reference);
+ assert.equal(first.state,"ambiguous");assert.equal(googleDelivered.size,1);assert.equal(googlePosts.length,1);
+ h.env.EMAIL_PROVIDER="brevo";dueMail(h,v.reference);await h.doObj.alarm();await h.ctx.flush();
+ const pinned=mailRow(h,v.reference);assert.equal(pinned.state,"ambiguous");assert.equal(pinned.provider,"google_apps_script");assert.equal(pinned.idempotency_key,first.idempotency_key);assert.equal(brevoPostCalls.length,0);
+ h.env.EMAIL_PROVIDER="google_apps_script";dueMail(h,v.reference);await h.doObj.alarm();await h.ctx.flush();
+ assert.equal(mailRow(h,v.reference).state,"sent");assert.equal(googlePosts.length,2);assert.equal(googlePosts[0].id,googlePosts[1].id);assert.equal(googleDelivered.size,1);
+});
+await test("Google adapter: existing ambiguous Brevo row pauses on Google, resumes only with Brevo",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie);brevoAcceptThenDrop=true;
+ const v=await googleBook(h,cookie,barber);const b=mailRow(h,v.reference);
+ assert.equal(b.state,"ambiguous");assert.equal(b.provider,"brevo");assert.equal(brevoDelivered.length,1);
+ Object.assign(h.env,googleEnv());dueMail(h,v.reference);await h.doObj.alarm();await h.ctx.flush();
+ assert.equal(mailRow(h,v.reference).provider,"brevo");assert.equal(googlePosts.length,0);assert.equal(brevoPostCalls.length,1);
+ h.env.EMAIL_PROVIDER="brevo";dueMail(h,v.reference);await h.doObj.alarm();await h.ctx.flush();assert.equal(mailRow(h,v.reference).state,"sent");assert.equal(brevoDelivered.length,1);
+});
+await test("Google adapter: old/cancelled/past backlog held, recent unattempted future confirmation sends",async()=>{
+ const h=createHarness({BREVO_API_KEY:"",BREVO_SENDER_EMAIL:""}),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie);
+ const stale=await googleBook(h,cookie,barber,600),cancelled=await googleBook(h,cookie,barber,660),past=await googleBook(h,cookie,barber,720),recent=await googleBook(h,cookie,barber,780);
+ h.storage.db.prepare("UPDATE booking_emails SET queued_at=? WHERE appointment=?").run(Date.now()-90000000,stale.reference);
+ h.storage.db.prepare("UPDATE appointments SET status='cancelled' WHERE id=?").run(cancelled.reference);
+ h.storage.db.prepare("UPDATE appointments SET day='2020-01-01' WHERE id=?").run(past.reference);
+ Object.assign(h.env,googleEnv());for(const v of [stale,cancelled,past,recent])dueMail(h,v.reference);
+ await h.doObj.alarm();await h.ctx.flush();
+ for(const v of [stale,past]){const m=mailRow(h,v.reference);assert.equal(m.state,"queued");assert.equal(m.next_retry,0);assert.equal(m.last_error,"backlog_revisar")}
+ assert.equal(mailRow(h,cancelled.reference).state,"permanent_error");assert.equal(mailRow(h,recent.reference).state,"sent");
+ assert.equal(googlePosts.length,1);assert.equal(h.storage.db.prepare("SELECT COUNT(*) n FROM booking_emails").get().n,4);
+});
+await test("Google adapter: local rolling quota blocks 101st before network; provider quota cools all rows",async()=>{
+ const h=createHarness(googleEnv()),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie);
+ for(let i=0;i<100;i++)h.storage.db.prepare("INSERT INTO google_mail_usage VALUES(?,?)").run(crypto.randomUUID(),Date.now()-3600000);
+ const v=await googleBook(h,cookie,barber,600);assert.equal(googlePosts.length,0);assert.equal(mailRow(h,v.reference).last_error,"google_cuota_local");
+ h.storage.db.prepare("UPDATE google_mail_usage SET attempted_at=?").run(Date.now()-90000000);
+ dueMail(h,v.reference);googleMode="quota";await h.doObj.alarm();await h.ctx.flush();
+ let m=mailRow(h,v.reference);assert.equal(m.state,"queued");assert.equal(m.attempts,0);assert.equal(m.last_error,"google_cuota_agotada");assert(m.next_retry>Date.now()+3500000);
+ const b=await googleBook(h,cookie,barber,660);assert.equal(mailRow(h,b.reference).last_error,"google_cuota_agotada");assert.equal(googlePosts.length,1);
+ assert.equal(brevoPostCalls.length,0);
+});
+await test("Google adapter: uncertain final and wrong success message ID never claim delivery",async()=>{
+ const h=createHarness(googleEnv()),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie);
+ googleMode="uncertain";const halted=await googleBook(h,cookie,barber,600);assert.equal(mailRow(h,halted.reference).state,"ambiguous_halted");
+ googleMode="wrong_id";const wrong=await googleBook(h,cookie,barber,660);assert.equal(mailRow(h,wrong.reference).state,"ambiguous");
+ assert.equal(googleDelivered.size,0);assert.equal(brevoPostCalls.length,0);
 });
 
 console.log(`\nALL ${results.length} BACKEND TESTS PASSED!`);

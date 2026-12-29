@@ -1,4 +1,5 @@
 import {serveAsset} from "./assets.js";
+import {serveEmailPhoto} from "./email-photo.js";
 // Each Worker chooses a constant role in its own entry point; incoming headers cannot change it.
 const rules={
  owner:{GET:["/api/public","/api/slots","/api/session","/api/dashboard","/api/live","/api/calendar.ics","/api/reviews/owner"],POST:["/api/reviews/issue","/api/reviews/moderate","/api/login","/api/logout","/api/book","/api/staff","/api/appointment","/api/attendance","/api/ai","/api/mp/webhook","/api/mp/check"]},
@@ -13,7 +14,7 @@ const htmlHeaders={"Content-Type":"text/html; charset=utf-8","Cache-Control":"no
 export async function serve(req,env,site,html){
   const u=new URL(req.url);
   if(u.protocol!=="https:")return json({error:"Usá HTTPS."},403);
-  const asset=serveAsset(u.pathname,req.method);
+  const asset=serveEmailPhoto(u.pathname,req.method)||serveAsset(u.pathname,req.method);
   if(asset)return asset;
   if(u.pathname.startsWith("/api/")){
     if(!allowedRoute(site,u.pathname,req.method))return json({error:"Esta función no pertenece a este sitio."},404);
