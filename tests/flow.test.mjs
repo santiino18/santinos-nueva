@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {closureReason} from "../closures.js";
 import { DatabaseSync } from "node:sqlite";
 import { register } from "node:module";
 import crypto from "node:crypto";
@@ -320,7 +321,7 @@ function createHarness(envOverrides = {}) {
 
   function nextOpenDay(offsetDays = 3) {
     const d = new Date(Date.now() - 10800000 + offsetDays * 86400000);
-    while (![2, 3, 4, 5, 6].includes(d.getUTCDay())) d.setUTCDate(d.getUTCDate() + 1);
+    while (![2, 3, 4, 5, 6].includes(d.getUTCDay())||closureReason(d.toISOString().slice(0,10))) d.setUTCDate(d.getUTCDate() + 1);
     return d.toISOString().slice(0, 10);
   }
 
@@ -1238,6 +1239,73 @@ await test("Concurrency: missing Brevo config backs off whole queue; obsolete ro
  h.storage.db.prepare("UPDATE booking_emails SET next_retry=? WHERE appointment=?").run(Date.now()-1,v.reference);
  await h.doObj.alarm();state=h.storage.db.prepare("SELECT state,next_retry FROM booking_emails WHERE appointment=?").get(v.reference);
  assert.equal(state.state,"permanent_error");assert.equal(state.next_retry,0);assert.equal(await h.storage.getAlarm(),null);assert.equal(brevoPostCalls.length,0);
+});
+
+
+await test("Closures: public range, slots (specific/any), and booking for clients/owner/staff block closed dates",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie);
+ const pub=await (await h.call("client","/api/public")).json();
+ assert(Array.isArray(pub.closures));
+ const day=pub.closures.find(x=>x.day>pub.today)?.day;
+ assert(day,"next 60 days should include a closure");const expected=closureReason(day);
+ assert(expected);assert(pub.closures.every(x=>x.day>=pub.today&&x.day<=pub.maxDate&&x.reason===closureReason(x.day)));
+ const all=await (await h.call("client","/api/slots?barber=any&service=corte&day="+day)).json();
+ assert.deepEqual(all,{slots:[],counts:{},closure:expected});
+ const exact=await (await h.call("owner","/api/slots?barber="+barber+"&service=corte&day="+day)).json();
+ assert.deepEqual(exact,{slots:[],closure:expected});
+ const base={barber,service:"corte",day,start:600,customer:"Fixture",phone:"3410000000",email:"test@example.com"};
+ for(const [site,path,session] of [["client","/api/request",undefined],["client","/api/mp/start",undefined],["owner","/api/book",cookie]]){
+    const r=await h.call(site,path,{method:"POST",cookie:session,body:{...base,request_id:crypto.randomUUID()}});
+    assert.equal(r.status,409);assert.equal((await r.json()).closure,expected);
+ }
+ const staffCall=(path,body,session)=>serve(new Request("https://barberos.fixture.example"+path,{method:"POST",headers:{Origin:"https://barberos.fixture.example","Content-Type":"application/json","cf-connecting-ip":"192.0.2.40",...(session?{Cookie:session}:{})},body:JSON.stringify(body)}),h.env,"staff","<html>fixture</html>");
+ const staffLogin=await staffCall("/api/login",{role:"staff",barber,password:"test-barber-password-2026"});
+ assert.equal(staffLogin.status,200);const staffCookie=staffLogin.headers.get("set-cookie").split(";")[0];
+ const staffBook=await staffCall("/api/book",{...base,request_id:crypto.randomUUID()},staffCookie);
+ assert.equal(staffBook.status,409);assert.equal((await staffBook.json()).closure,expected);
+ assert.equal(h.storage.db.prepare("SELECT COUNT(*) n FROM appointments").get().n,0);
+ assert.equal(mpCalls.length,0);assert.equal(brevoPostCalls.length,0);
+ const good=h.nextOpenDay(3);
+ const allowed=await h.call("client","/api/request",{method:"POST",body:{...base,day:good,request_id:crypto.randomUUID()}});
+ assert.equal(allowed.status,201);
+});
+await test("Closures: existing pending appointment stays in place, idempotent retrieval and confirmation allowed",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie),day=h.nextOpenDay(3);
+ const pub=await (await h.call("client","/api/public")).json(),closed=pub.closures.find(x=>x.day>pub.today).day;
+ const request={barber,service:"corte",day,start:600,customer:"Fixture",phone:"3410000000",request_id:crypto.randomUUID()};
+ const pending=await h.call("client","/api/request",{method:"POST",body:request});assert.equal(pending.status,201);
+ const {reference,lookup}=await pending.json();
+ // Local synthetic fixture representing a reservation stored before the closure rule.
+ h.storage.db.prepare("UPDATE appointments SET day=? WHERE id=?").run(closed,reference);
+ let t=h.storage.db.prepare("SELECT * FROM appointments WHERE id=?").get(reference);assert.equal(t.status,"pending");
+ const repeat=await h.call("client","/api/request",{method:"POST",body:{...request,day:closed}});
+ assert.equal(repeat.status,200);assert.equal((await repeat.json()).reference,reference);
+ const confirmed=await h.call("owner","/api/appointment",{method:"POST",cookie,body:{id:reference,version:t.version,action:"state",status:"booked"}});
+ assert.equal(confirmed.status,200);t=h.storage.db.prepare("SELECT * FROM appointments WHERE id=?").get(reference);
+ assert.equal(t.status,"booked");assert.equal(t.day,closed);assert.equal(t.start,600);
+ const view=await h.call("client","/api/booking",{method:"POST",body:{lookup}});assert.equal(view.status,200);assert.equal((await view.json()).day,closed);
+ // Confirmability checks don't collide with their own row.
+ assert.equal(h.doObj.canConfirmAppointment({...t,status:"pending"}),true);
+ assert.equal(h.doObj.canConfirmAppointment({...t,status:"expired"}),false);
+});
+
+await test("Closures: approved payment still confirms an existing pending reservation; expired closed-date late payment goes to review",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie),day=h.nextOpenDay(3);
+ const pub=await (await h.call("client","/api/public")).json(),closed=pub.closures.find(x=>x.day>pub.today).day;
+ const start=async (minute)=>await (await h.call("client","/api/mp/start",{method:"POST",body:{barber,service:"corte",day,start:minute,customer:"Fixture",phone:"3410000000",email:"paid"+minute+"@example.com",request_id:crypto.randomUUID()}})).json();
+ const pending=await start(600),late=await start(660);
+ h.storage.db.prepare("UPDATE appointments SET day=? WHERE id=?").run(closed,pending.reference);
+ h.storage.db.prepare("UPDATE appointments SET day=?,status='expired',expires=0 WHERE id=?").run(closed,late.reference);
+ for(const id of mpOrders.keys()){
+   const order=mpOrders.get(id);order.status="processed";order.status_detail="accredited";order.total_paid_amount="20000.00";order.last_updated_date=new Date(Date.now()+1000).toISOString();
+   assert.equal((await h.sendMPWebhook(id)).status,200);
+ }
+ const p=h.storage.db.prepare("SELECT status,day,start,paid FROM appointments WHERE id=?").get(pending.reference);
+ assert.equal(p.status,"booked");assert.equal(p.day,closed);assert.equal(p.start,600);assert.equal(p.paid,20000);
+ const l=h.storage.db.prepare("SELECT status,day,start FROM appointments WHERE id=?").get(late.reference);
+ assert.equal(l.status,"expired");assert.equal(l.day,closed);
+ assert.equal(h.storage.db.prepare("SELECT state FROM mp_orders WHERE appointment=?").get(late.reference).state,"review");
+ assert.equal(brevoDelivered.length,1);
 });
 
 console.log(`\nALL ${results.length} BACKEND TESTS PASSED!`);
