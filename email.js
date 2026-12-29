@@ -255,7 +255,7 @@ export function buildConfirmationEmail({ id, code, customer, serviceName, barber
           <tr>
             <td style="padding:16px 24px 24px 24px;border-top:1px solid #252218;background-color:#100c09;">
               <p style="margin:0 0 8px 0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:12px;line-height:1.55;color:#d8d3c8;">
-                Este correo es un comprobante de <strong style="color:#f5f2eb;">reserva de turno</strong>. Si necesitás reprogramar o hacer una consulta, escribinos por WhatsApp al <a href="https://wa.me/5493412756955" style="color:#c8ff3d;text-decoration:none;">+54 9 341 275-6955</a>.
+                Este correo es un comprobante de <strong style="color:#f5f2eb;">reserva de turno</strong>. Si necesitás reprogramar o hacer una consulta, escribinos por WhatsApp al <a href="https://wa.me/5493416806705" style="color:#c8ff3d;text-decoration:none;">+54 9 341 680-6705</a>.
               </p>
               <p style="margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:11px;line-height:1.5;color:#a8a296;">
                 Santino’s Barbería · ${safeAddr} · Santa Fe, Argentina
@@ -290,7 +290,7 @@ export function buildConfirmationEmail({ id, code, customer, serviceName, barber
     ...(cal.appleUrl ? [`Agregar a Apple Calendar: ${cal.appleUrl}`] : []),
     "",
     "Este correo es un comprobante de reserva de turno.",
-    "Consultas o reprogramaciones: WhatsApp +54 9 341 275-6955.",
+    "Consultas o reprogramaciones: WhatsApp +54 9 341 680-6705.",
     `Santino’s Barbería · ${ADDRESS} · Santa Fe, Argentina`
   ];
 
