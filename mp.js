@@ -28,17 +28,18 @@ export function amountCents(value){
  return Number.isSafeInteger(n)?n:null;
 }
 export function orderBody(t,m,email,origin){
- const returnURL=new URL("/",origin);returnURL.searchParams.set("payment",m.lookup);
- const url=returnURL.href,amount=Number(t.price).toFixed(2);
+ const makeReturn=tag=>{const u=new URL("/",origin);u.searchParams.set("payment",m.lookup);u.searchParams.set("mp_return",tag);return u.href};
+ const amount=Number(t.price).toFixed(2);
  return {type:"online",processing_mode:"manual",capture_mode:"automatic",total_amount:amount,external_reference:"santino_"+t.id,
   expiration_time:"PT20M",description:"Turno en Santino’s",payer:{email},items:[{title:t.service_name,quantity:1,unit_price:amount}],
-  config:{statement_descriptor:"SANTINOS",online:{success_url:url,failure_url:url,pending_url:url,auto_return:"all"},payment_method:{max_installments:1,not_allowed_types:["ticket","atm"]}}};
+  config:{statement_descriptor:"SANTINOS",online:{success_url:makeReturn("success"),failure_url:makeReturn("failure"),pending_url:makeReturn("pending"),auto_return:"all"},payment_method:{max_installments:1,not_allowed_types:["ticket","atm"]}}};
 }
 export async function mpFetch(config,path,{method="GET",body,key}={}){
  const headers={Authorization:"Bearer "+config.token,Accept:"application/json"};
- if(body){headers["Content-Type"]="application/json";headers["X-Idempotency-Key"]=key}
+ if(key)headers["X-Idempotency-Key"]=key;
+ if(body!==undefined)headers["Content-Type"]="application/json";
  try{
-  const r=await fetch(MP_BASE+path,{method,headers,...(body?{body:JSON.stringify(body)}:{}),redirect:"error",signal:AbortSignal.timeout(12500)});
+  const r=await fetch(MP_BASE+path,{method,headers,...(body!==undefined?{body:JSON.stringify(body)}:{}),redirect:"error",signal:AbortSignal.timeout(12500)});
   let value=null;try{value=await r.json()}catch{}
   return {ok:r.ok,status:r.status,value};
  }catch{return {ok:false,status:0,value:null}}
@@ -60,3 +61,29 @@ export function verifiedOrder(order,m,t){
  return true;
 }
 export const providerPaid=(order,m)=>order.status==="processed"&&order.status_detail==="accredited"&&amountCents(order.total_paid_amount)===m.amount*100;
+export const shortCode=id=>"SNT-"+String(id||"").replace(/-/g,"").slice(0,8).toUpperCase();
+const safeToken=v=>typeof v==="string"&&/^[a-z0-9_]{1,50}$/i.test(v)?v.toLowerCase():"rejected";
+export function inspectOrderPayments(order){
+ const payments=Array.isArray(order?.transactions?.payments)?order.transactions.payments:[];
+ const hasPayments=payments.length>0;
+ if(!hasPayments||!["created","action_required"].includes(String(order?.status||"")))return {hasPayments,attemptRejected:false,attemptDetail:""};
+ if(payments.some(p=>["processed","processing"].includes(String(p?.status||""))))return {hasPayments,attemptRejected:false,attemptDetail:""};
+ const last=payments[payments.length-1];
+ const st=String(last?.status||"");
+ if(st==="failed"||st==="rejected")return {hasPayments,attemptRejected:true,attemptDetail:safeToken(last?.status_detail||"rejected")};
+ return {hasPayments,attemptRejected:false,attemptDetail:""};
+}
+export const toRFC3339=ms=>new Date(ms).toISOString().replace(/\.\d{3}Z$/,"Z");
+export async function searchOrderByReference(config,apptId,createdMs){
+ const ref="santino_"+apptId;
+ const now=Date.now();
+ const begin=toRFC3339(Math.min(createdMs||now,now)-86400000);
+ const buildPath=endMs=>`/v1/orders?begin_date=${encodeURIComponent(begin)}&end_date=${encodeURIComponent(toRFC3339(endMs))}&external_reference=${encodeURIComponent(ref)}&offset=0&limit=10`;
+ let res=await mpFetch(config,buildPath(now+60000));
+ if(!res.ok&&res.status===400)res=await mpFetch(config,buildPath(now));
+ if(!res.ok)return {ok:false,status:res.status,matches:[]};
+ const list=Array.isArray(res.value?.data)?res.value.data:Array.isArray(res.value?.results)?res.value.results:[];
+ const matches=list.filter(o=>String(o?.external_reference||"")===ref);
+ return {ok:true,status:res.status,matches};
+}
+
