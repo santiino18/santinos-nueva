@@ -263,6 +263,11 @@ export class NuevaAgenda {
     this.broadcast();return this.bookingReply(this.row("SELECT * FROM appointments WHERE id=?",id),b,201);
   }
   mpFeatures(){const c=mpConfig(this.env);return {enabled:!!c,mode:c?.mode||"disabled"}}
+  emailFeatures(){
+    const apiKey=typeof this.env?.BREVO_API_KEY==="string"&&this.env.BREVO_API_KEY.trim().length>=16;
+    const senderEmail=typeof this.env?.BREVO_SENDER_EMAIL==="string"&&emailOK(this.env.BREVO_SENDER_EMAIL.trim());
+    return {enabled:!!brevoConfig(this.env),apiKey,senderEmail};
+  }
   mpInfo(id){return this.row("SELECT * FROM mp_orders WHERE appointment=?",id)}
   canConfirmAppointment(appt){
     const b=this.staffInfo(appt.barber);
@@ -892,7 +897,7 @@ export class NuevaAgenda {
       if(this.expire())this.broadcast();
       if(path==="/api/mp/webhook"&&site==="owner")return await this.webhookMP(req);
       if(path==="/api/calendar.ics"&&req.method==="GET")return await this.calendarICS(req,u);
-      if(path==="/api/public"&&req.method==="GET")return json({services,barbers:this.publicStaff(true),today:today(),maxDate:addDays(today(),60),payments:this.mpFeatures()});
+      if(path==="/api/public"&&req.method==="GET")return json({services,barbers:this.publicStaff(true),today:today(),maxDate:addDays(today(),60),payments:this.mpFeatures(),email:this.emailFeatures()});
       if(path==="/api/slots"&&req.method==="GET")return json(this.available(u.searchParams.get("barber"),u.searchParams.get("service"),u.searchParams.get("day")));
       let p={};if(req.method==="POST"){const raw=await req.text();if(raw.length>20000)return error("Solicitud demasiado grande.",413);try{p=JSON.parse(raw)}catch{return error("Datos incorrectos.")}if(!p||typeof p!=="object"||Array.isArray(p))return error("Datos incorrectos.")}
       if(path==="/api/login"&&req.method==="POST"){if(p.role!==site)return error("Este acceso pertenece a otro sitio.",403);return await this.signIn(req,p)}
