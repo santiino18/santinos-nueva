@@ -345,7 +345,7 @@ export async function sendBrevoEmail(cfg, { toEmail, toName, subject, htmlConten
     if (r.status === 400 || r.status === 422) {
       return { ok: false, deduplicated: false, status: r.status, messageId: "", permanent: true, ambiguous: false, reason: `http_${r.status}` };
     }
-    if ([401, 403, 429, 503].includes(r.status)) {
+    if ([401, 403, 429].includes(r.status)) {
       return { ok: false, deduplicated: false, status: r.status, messageId: "", permanent: false, ambiguous: false, reason: `http_${r.status}` };
     }
     return { ok: false, deduplicated: false, status: r.status, messageId: "", permanent: false, ambiguous: true, reason: `http_${r.status}` };

@@ -50,7 +50,8 @@ function makeStorage() {
       }
     },
     async getAlarm() { return alarmAt; },
-    async setAlarm(ts) { alarmAt = ts; }
+    async setAlarm(ts) { alarmAt = ts; },
+    async deleteAlarm() { alarmAt = null; }
   };
 }
 
@@ -79,6 +80,8 @@ let mpModeSim = "live";
 let mpForceNetworkError = false;
 let mpDropCreateResponseAfterAccept = false;
 let mpForceCancelDenied = false;
+let mpSearchReturnEmpty = false;
+let mpRetryPostStatus = 0;
 
 const brevoPostCalls = [];
 const brevoDelivered = [];
@@ -87,6 +90,7 @@ let brevoSearchCalls = 0;
 let brevoStatus = 201;
 let brevoNetworkFail = false;
 let brevoAcceptThenDrop = false;
+let brevoAcceptThen503 = false;
 let brevoHideFromLogs = false;
 let brevoSearchFail = false;
 
@@ -106,6 +110,9 @@ globalThis.fetch = async (url, init = {}) => {
       const idem = headers["X-Idempotency-Key"];
       assert.ok(idem, "Create order must include X-Idempotency-Key");
       const existing = [...mpOrders.values()].find((o) => o._idem === idem);
+      if (mpRetryPostStatus && (existing || mpCalls.filter((c) => c.method === "POST" && c.path === "/v1/orders").length > 1)) {
+        return new Response(JSON.stringify({ error: "auth_error" }), { status: mpRetryPostStatus });
+      }
       if (existing) return new Response(JSON.stringify(existing), { status: 200 });
       const body = JSON.parse(init.body);
       const id = (mpModeSim === "test" ? "ORDTST" : "ORD") + crypto.randomBytes(10).toString("hex").toUpperCase();
@@ -140,6 +147,9 @@ globalThis.fetch = async (url, init = {}) => {
       const bMs = Date.parse(begin), eMs = Date.parse(end);
       assert.ok(Number.isFinite(bMs) && Number.isFinite(eMs), "Dates must be RFC3339");
       assert.ok(eMs >= bMs && eMs - bMs <= 30 * 86400000, "Date range must be <= 30 days");
+      if (mpSearchReturnEmpty) {
+        return new Response(JSON.stringify({ data: [], paging: { total: "0", total_pages: "0", offset: "0", limit: "10" } }), { status: 200 });
+      }
       const data = [...mpOrders.values()].filter((o) => !extRef || o.external_reference === extRef);
       return new Response(JSON.stringify({ data, paging: { total: String(data.length), total_pages: "1", offset: "0", limit: "10" } }), { status: 200 });
     }
@@ -195,6 +205,10 @@ globalThis.fetch = async (url, init = {}) => {
     if (brevoAcceptThenDrop) {
       brevoAcceptThenDrop = false;
       throw new TypeError("Simulated TCP drop after Brevo accepted email");
+    }
+    if (brevoAcceptThen503) {
+      brevoAcceptThen503 = false;
+      return new Response(JSON.stringify({ code: "service_unavailable", message: "Accepted then 503" }), { status: 503 });
     }
     return new Response(JSON.stringify({ messageId }), { status: brevoStatus });
   }
@@ -333,9 +347,12 @@ async function test(name, fn) {
   mpForceNetworkError = false;
   mpDropCreateResponseAfterAccept = false;
   mpForceCancelDenied = false;
+  mpSearchReturnEmpty = false;
+  mpRetryPostStatus = 0;
   brevoStatus = 201;
   brevoNetworkFail = false;
   brevoAcceptThenDrop = false;
+  brevoAcceptThen503 = false;
   brevoHideFromLogs = false;
   brevoSearchFail = false;
   await fn();
@@ -582,7 +599,13 @@ await test("Finding 2B: Idempotent seal on empty search, alarm() cancels expired
   mpForceNetworkError = true;
   await h.doObj.alarm();
   assert.equal(h.storage.db.prepare("SELECT status FROM appointments WHERE id=?").get(s2.reference).status, "pending");
+  const alarmAfterFail = await h.storage.getAlarm();
+  assert.ok(alarmAfterFail >= Date.now() + 25000, "Alarm must respect backoff after failed expired verification");
+  const callsBeforeImmediate = mpCalls.length;
   mpForceNetworkError = false;
+  await h.doObj.alarm();
+  assert.equal(mpCalls.length, callsBeforeImmediate, "Immediate alarm before next_check must not query MP again");
+  h.storage.db.prepare("UPDATE mp_orders SET next_check=? WHERE appointment=?").run(Date.now() - 1000, s2.reference);
   await h.doObj.alarm();
   assert.equal(h.storage.db.prepare("SELECT status FROM appointments WHERE id=?").get(s2.reference).status, "expired");
   assert.equal(mpOrders.get(oid2).status, "canceled");
@@ -823,7 +846,7 @@ await test("Regression: concurrent bookings prevent overlap; request_id is idemp
   assert.equal(mpOrders.size, 2);
 });
 
-await test("Regression: closed tab reconciles via alarm(); definite Brevo 503 retries cleanly", async () => {
+await test("Regression: closed tab reconciles via alarm(); Brevo 503 is ambiguous and retries safely with same key inside window", async () => {
   brevoStatus = 503;
   const h = createHarness();
   const cookie = await h.ownerCookie();
@@ -845,7 +868,9 @@ await test("Regression: closed tab reconciles via alarm(); definite Brevo 503 re
   await h.ctx.flush();
 
   assert.equal(h.storage.db.prepare("SELECT status FROM appointments WHERE id=?").get(s.reference).status, "booked");
-  assert.equal(h.storage.db.prepare("SELECT state FROM booking_emails WHERE appointment=?").get(s.reference).state, "failed");
+  const mailRow1 = h.storage.db.prepare("SELECT state, idempotency_key FROM booking_emails WHERE appointment=?").get(s.reference);
+  assert.equal(mailRow1.state, "ambiguous");
+  assert.ok(mailRow1.idempotency_key);
   assert.equal(brevoDelivered.length, 0);
 
   brevoStatus = 201;
@@ -853,6 +878,8 @@ await test("Regression: closed tab reconciles via alarm(); definite Brevo 503 re
   await h.doObj.alarm();
   await h.ctx.flush();
   assert.equal(h.storage.db.prepare("SELECT state FROM booking_emails WHERE appointment=?").get(s.reference).state, "sent");
+  assert.equal(brevoPostCalls.length, 2);
+  assert.equal(brevoPostCalls[1].headers.idempotencyKey, mailRow1.idempotency_key);
   assert.equal(brevoDelivered.length, 1);
 });
 
@@ -914,9 +941,212 @@ await test("Regression: in-flight creating order (<20s) blocks immediate cancel 
     method: "POST",
     body: { barber: barberId, service: "corte", day, start: 660, customer: "InFlight", phone: "3415550119", email: "if@example.com", request_id: idemId }
   });
-  assert.equal(r2.status, 201);
+  assert.equal(r2.status, 200);
   assert.equal((await r2.json()).reference, j1.reference);
   assert.equal(mpOrders.size, 1);
+});
+
+// New Independent Review Test 1: accepted MP creation + dropped response + empty search + 401/403 retry
+await test("Review Extra 1: Accepted creation with dropped response, empty search, and 401/403 retry keeps slot protected until confirmed canceled", async () => {
+  const h = createHarness();
+  const cookie = await h.ownerCookie();
+  const barberId = await h.seedBarber(cookie);
+  const day = h.nextOpenDay(3);
+  const reqId = crypto.randomUUID();
+
+  mpDropCreateResponseAfterAccept = true;
+  const r1 = await h.call("client", "/api/mp/start", {
+    method: "POST",
+    body: { barber: barberId, service: "corte", day, start: 660, customer: "Auth Retry", phone: "3415550120", email: "authretry@example.com", request_id: reqId }
+  });
+  assert.equal(r1.status, 202);
+  const j1 = await r1.json();
+  assert.equal(mpOrders.size, 1, "Order was accepted by MP before connection dropped");
+
+  // Search temporarily returns 0 orders and retry POST returns 401 (then 403)
+  mpSearchReturnEmpty = true;
+  mpRetryPostStatus = 401;
+  h.storage.db.prepare("UPDATE mp_orders SET created=? WHERE appointment=?").run(Date.now() - 30000, j1.reference);
+
+  const c401 = await h.call("client", "/api/mp/cancel", { method: "POST", body: { lookup: j1.lookup } });
+  assert.equal(c401.status, 503, "401 after ambiguous creation must NOT release slot");
+  assert.equal(h.storage.db.prepare("SELECT status FROM appointments WHERE id=?").get(j1.reference).status, "pending");
+
+  // Retry startMP with same request_id while 403 occurs -> still 202 & protected
+  mpRetryPostStatus = 403;
+  const rRetry = await h.call("client", "/api/mp/start", {
+    method: "POST",
+    body: { barber: barberId, service: "corte", day, start: 660, customer: "Auth Retry", phone: "3415550120", email: "authretry@example.com", request_id: reqId }
+  });
+  assert.equal(rRetry.status, 202, "403 on retry after ambiguous creation must NOT cancel appointment");
+  assert.equal(h.storage.db.prepare("SELECT status FROM appointments WHERE id=?").get(j1.reference).status, "pending");
+
+  // Past deadline alarm() while search is empty and retry returns 401 -> still pending & slot unavailable
+  mpRetryPostStatus = 401;
+  h.storage.db.prepare("UPDATE appointments SET expires=? WHERE id=?").run(Date.now() - 5000, j1.reference);
+  h.storage.db.prepare("UPDATE mp_orders SET next_check=? WHERE appointment=?").run(Date.now() - 1000, j1.reference);
+  await h.doObj.alarm();
+  assert.equal(h.storage.db.prepare("SELECT status FROM appointments WHERE id=?").get(j1.reference).status, "pending");
+  const slotsHeld = await (await h.call("client", `/api/slots?barber=${barberId}&service=corte&day=${day}`)).json();
+  assert.ok(!slotsHeld.slots.includes(660), "Slot must stay blocked while order existence is uncertain");
+
+  // Provider recovers -> reconciles existing order, cancels, confirms canceled, then releases slot
+  mpSearchReturnEmpty = false;
+  mpRetryPostStatus = 0;
+  const cRecovered = await h.call("client", "/api/mp/cancel", { method: "POST", body: { lookup: j1.lookup } });
+  assert.equal(cRecovered.status, 200);
+  const recJson = await cRecovered.json();
+  assert.equal(recJson.payment, "cancelled");
+  assert.equal(recJson.booking, "cancelled");
+  assert.equal(mpOrders.size, 1, "Must never create a second order");
+  const slotsFree = await (await h.call("client", `/api/slots?barber=${barberId}&service=corte&day=${day}`)).json();
+  assert.ok(slotsFree.slots.includes(660), "Slot is released only after verified cancel");
+});
+
+// New Independent Review Test 2: Brevo accepts email then returns 503, retry after 31 minutes
+await test("Review Extra 2: Brevo accepts email then returns 503; after 31m never sends a second POST or new key and reconciles cleanly", async () => {
+  const h = createHarness();
+  const cookie = await h.ownerCookie();
+  const barberId = await h.seedBarber(cookie);
+  const day = h.nextOpenDay(3);
+
+  const s = await (await h.call("client", "/api/mp/start", {
+    method: "POST",
+    body: { barber: barberId, service: "corte", day, start: 660, customer: "Brevo 503", phone: "3415550121", email: "b503@example.com", request_id: crypto.randomUUID() }
+  })).json();
+  const oid = [...mpOrders.keys()][0];
+  mpOrders.get(oid).status = "processed";
+  mpOrders.get(oid).status_detail = "accredited";
+  mpOrders.get(oid).total_paid_amount = "20000.00";
+  mpOrders.get(oid).last_updated_date = new Date(Date.now() + 1000).toISOString();
+
+  brevoAcceptThen503 = true;
+  brevoHideFromLogs = true;
+  await h.sendMPWebhook(oid);
+
+  assert.equal(brevoPostCalls.length, 1);
+  assert.equal(brevoDelivered.length, 1);
+  const m1 = h.storage.db.prepare("SELECT state, idempotency_key, ambiguous_since FROM booking_emails WHERE appointment=?").get(s.reference);
+  assert.equal(m1.state, "ambiguous", "503 must be treated as ambiguous, never definite failure");
+  assert.ok(m1.idempotency_key);
+  assert.ok(m1.ambiguous_since > 0);
+  const originalKey = m1.idempotency_key;
+
+  // Advance 31 minutes (past Brevo's 30m idempotency TTL) with logs still hidden
+  const t31 = Date.now() - 31 * 60000;
+  h.storage.db.prepare("UPDATE booking_emails SET idem_started_at=?, ambiguous_since=?, next_retry=? WHERE appointment=?").run(t31, t31, Date.now() - 1000, s.reference);
+  await h.doObj.alarm();
+  await h.ctx.flush();
+
+  assert.equal(brevoPostCalls.length, 1, "Must NEVER send a second POST after 31 minutes");
+  assert.equal(brevoDelivered.length, 1, "Must NEVER deliver a duplicate email");
+  const mMid = h.storage.db.prepare("SELECT state, idempotency_key FROM booking_emails WHERE appointment=?").get(s.reference);
+  assert.equal(mMid.state, "ambiguous");
+  assert.equal(mMid.idempotency_key, originalKey, "Must NEVER rotate idempotency key after ambiguous 503");
+
+  // Logs become visible -> read-only reconciliation confirms sent without another POST
+  brevoHideFromLogs = false;
+  h.storage.db.prepare("UPDATE booking_emails SET next_retry=? WHERE appointment=?").run(Date.now() - 1000, s.reference);
+  await h.doObj.alarm();
+  await h.ctx.flush();
+  assert.equal(brevoPostCalls.length, 1);
+  assert.equal(brevoDelivered.length, 1);
+  const mDone = h.storage.db.prepare("SELECT state FROM booking_emails WHERE appointment=?").get(s.reference);
+  assert.equal(mDone.state, "sent");
+});
+
+// New Independent Review Test 3: Alarms respect next_check on processing+expired, handle unavailable config, and stop on manual review
+await test("Review Extra 3: Alarms respect next_check for processing+expired, back off on unavailable config, and stop on review", async () => {
+  // Part A: processing order with expired appointment keeps next_check backoff (~45s, never 1s) and halts at review (>60m)
+  {
+    const h = createHarness();
+    const cookie = await h.ownerCookie();
+    const barberId = await h.seedBarber(cookie);
+    const day = h.nextOpenDay(3);
+
+    const s = await (await h.call("client", "/api/mp/start", {
+      method: "POST",
+      body: { barber: barberId, service: "corte", day, start: 660, customer: "Proc Alarm", phone: "3415550122", email: "pa@example.com", request_id: crypto.randomUUID() }
+    })).json();
+    const oid = [...mpOrders.keys()][0];
+    mpOrders.get(oid).status = "processing";
+    mpOrders.get(oid).status_detail = "in_process";
+    await h.sendMPWebhook(oid);
+
+    // Expire appointment deadline while next_check is +45s in the future
+    const futureCheck = Date.now() + 45000;
+    h.storage.db.prepare("UPDATE appointments SET expires=? WHERE id=?").run(Date.now() - 5000, s.reference);
+    h.storage.db.prepare("UPDATE mp_orders SET next_check=? WHERE appointment=?").run(futureCheck, s.reference);
+
+    await h.doObj.scheduleMP();
+    const scheduled1 = await h.storage.getAlarm();
+    assert.ok(scheduled1 >= Date.now() + 40000, `Expected alarm >= +40s, got delta ${scheduled1 - Date.now()}ms`);
+
+    const callsBefore = mpCalls.length;
+    await h.doObj.alarm();
+    assert.equal(mpCalls.length, callsBefore, "Immediate alarm on processing order before next_check must not query MP");
+    const scheduled2 = await h.storage.getAlarm();
+    assert.ok(scheduled2 >= Date.now() + 40000, "Alarm must remain ~45s in future, never 1s loop");
+
+    // Simulate >60m in processing -> transitions to review=1, next_check=0, deletes alarm, keeps slot protected
+    h.storage.db.prepare("UPDATE mp_orders SET created=?, next_check=? WHERE appointment=?").run(Date.now() - 65 * 60000, Date.now() - 1000, s.reference);
+    await h.doObj.alarm();
+    const rowEnd = h.storage.db.prepare("SELECT review, next_check, state FROM mp_orders WHERE appointment=?").get(s.reference);
+    assert.equal(rowEnd.review, 1);
+    assert.equal(rowEnd.next_check, 0);
+    assert.equal(rowEnd.state, "processing");
+    assert.equal(h.storage.db.prepare("SELECT status FROM appointments WHERE id=?").get(s.reference).status, "pending");
+    assert.equal(await h.storage.getAlarm(), null, "Automatic alarms must stop once order requires manual review");
+  }
+
+  // Part B: temporarily unavailable MP config backs off (60s, never 1s), recovers when restored, and halts at review after 60m
+  {
+    const h = createHarness();
+    const cookie = await h.ownerCookie();
+    const barberId = await h.seedBarber(cookie);
+    const day = h.nextOpenDay(3);
+
+    const s1 = await (await h.call("client", "/api/mp/start", {
+      method: "POST",
+      body: { barber: barberId, service: "corte", day, start: 720, customer: "Cfg Recover", phone: "3415550123", email: "cr@example.com", request_id: crypto.randomUUID() }
+    })).json();
+    const s2 = await (await h.call("client", "/api/mp/start", {
+      method: "POST",
+      body: { barber: barberId, service: "corte", day, start: 780, customer: "Cfg Halt", phone: "3415550124", email: "ch@example.com", request_id: crypto.randomUUID() }
+    })).json();
+
+    h.storage.db.prepare("UPDATE appointments SET expires=? WHERE id IN (?,?)").run(Date.now() - 5000, s1.reference, s2.reference);
+    h.storage.db.prepare("UPDATE mp_orders SET created=? WHERE appointment=?").run(Date.now() - 65 * 60000, s2.reference);
+
+    const savedToken = h.env.MP_ACCESS_TOKEN;
+    h.env.MP_ACCESS_TOKEN = "";
+    await h.doObj.alarm();
+
+    const r1 = h.storage.db.prepare("SELECT review, next_check, exp_handled, provider_detail FROM mp_orders WHERE appointment=?").get(s1.reference);
+    assert.equal(r1.review, 0, "Recent order with temporarily unavailable config should back off, not permanently stop");
+    assert.equal(r1.exp_handled, 1);
+    assert.equal(r1.provider_detail, "configuracion_no_disponible");
+    assert.ok(r1.next_check >= Date.now() + 55000, "Unavailable config must back off >= 55s");
+    assert.equal(h.storage.db.prepare("SELECT status FROM appointments WHERE id=?").get(s1.reference).status, "pending");
+
+    const r2 = h.storage.db.prepare("SELECT review, next_check, provider_detail FROM mp_orders WHERE appointment=?").get(s2.reference);
+    assert.equal(r2.review, 1, "Order >60m with unavailable config must enter manual review");
+    assert.equal(r2.next_check, 0);
+    assert.equal(r2.provider_detail, "configuracion_no_disponible");
+    assert.equal(h.storage.db.prepare("SELECT status FROM appointments WHERE id=?").get(s2.reference).status, "pending");
+
+    const alarmAt = await h.storage.getAlarm();
+    assert.ok(alarmAt >= Date.now() + 55000, "Alarm must follow s1 backoff, never 1s");
+
+    // Restore config and advance s1 next_check -> s1 cancels/verifies and expires cleanly; s2 stays halted in review
+    h.env.MP_ACCESS_TOKEN = savedToken;
+    h.storage.db.prepare("UPDATE mp_orders SET next_check=? WHERE appointment=?").run(Date.now() - 1000, s1.reference);
+    await h.doObj.alarm();
+    assert.equal(h.storage.db.prepare("SELECT status FROM appointments WHERE id=?").get(s1.reference).status, "expired");
+    assert.equal(h.storage.db.prepare("SELECT state, review FROM mp_orders WHERE appointment=?").get(s1.reference).review, 0);
+    assert.equal(h.storage.db.prepare("SELECT review, next_check FROM mp_orders WHERE appointment=?").get(s2.reference).review, 1);
+    assert.equal(await h.storage.getAlarm(), null, "Once s1 expired and s2 is in review, no alarm should remain");
+  }
 });
 
 console.log(`\nALL ${results.length} BACKEND TESTS PASSED!`);
