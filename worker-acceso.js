@@ -1,3 +1,4 @@
+import {selectedEmailProvider,googleMailConfig,googleMailSecretOK,googleMailURL,sendGoogleAppsScriptEmail,GOOGLE_PROVIDER,GOOGLE_DAILY_LIMIT,GOOGLE_ROLLING_MS,GOOGLE_BACKLOG_MS,GOOGLE_AMBIGUOUS_MS,GOOGLE_QUOTA_BACKOFF_MS} from "./google-mail.js";
 import {closureReason,closuresBetween} from "./closures.js";
 import ownerHTML from "./dueno-horarios.html";
 import ownerReviewsHTML from "./owner-reviews.html";
@@ -154,6 +155,18 @@ export class NuevaAgenda {
     if(!mailColumns.some(c=>c.name==="idempotency_key"))this.sql.exec("ALTER TABLE booking_emails ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT ''");
     if(!mailColumns.some(c=>c.name==="idem_started_at"))this.sql.exec("ALTER TABLE booking_emails ADD COLUMN idem_started_at INTEGER NOT NULL DEFAULT 0");
     if(!mailColumns.some(c=>c.name==="ambiguous_since"))this.sql.exec("ALTER TABLE booking_emails ADD COLUMN ambiguous_since INTEGER NOT NULL DEFAULT 0");
+    if(!mailColumns.some(c=>c.name==="provider")){
+      this.sql.exec("ALTER TABLE booking_emails ADD COLUMN provider TEXT NOT NULL DEFAULT ''");
+      // Existing attempted rows were Brevo. Pin them rather than risk a cross-provider send.
+      this.sql.exec("UPDATE booking_emails SET provider='brevo' WHERE attempts>0 OR idempotency_key<>'' OR ambiguous_since>0 OR state IN ('sending','ambiguous','ambiguous_halted','sent')");
+    }
+    if(!mailColumns.some(c=>c.name==="queued_at")){
+      this.sql.exec("ALTER TABLE booking_emails ADD COLUMN queued_at INTEGER NOT NULL DEFAULT 0");
+      this.sql.exec("UPDATE booking_emails SET queued_at=COALESCE((SELECT created FROM appointments WHERE id=booking_emails.appointment),updated_at) WHERE state NOT IN ('none','idle')");
+    }
+    this.sql.exec("CREATE TABLE IF NOT EXISTS google_mail_usage(id TEXT PRIMARY KEY,attempted_at INTEGER NOT NULL)");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS google_mail_usage_time ON google_mail_usage(attempted_at)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS email_provider_limits(provider TEXT PRIMARY KEY,not_before INTEGER NOT NULL)");
   }
   rows(q,...a){return this.sql.exec(q,...a).toArray()}
   row(q,...a){return this.rows(q,...a)[0]||null}
@@ -273,7 +286,7 @@ export class NuevaAgenda {
       const added=this.run("INSERT INTO appointments(id,barber,service,service_name,price,duration,day,start,customer,phone,status,expires,created,commission,request_key,request_choice) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",id,b.id,s.id,s.name,s.price,s.min,p.day,p.start,client,tel,status,expires,now,b.commission,key,choice)>0;
       if(added){
         if(payment)this.run("INSERT INTO mp_orders(appointment,lookup,email_hash,mode,origin,amount,created,payer_email) VALUES(?,?,?,?,?,?,?,?)",id,lookupToken,payment.emailHash,payment.mode,payment.origin,s.price,now,payment.payerEmail||"");
-        this.run("INSERT INTO booking_emails(appointment,view_token,recipient,client_origin,state,next_retry,updated_at) VALUES(?,?,?,?,?,?,?)",id,lookupToken,storedEmail,clientOrigin,emailState,emailState==="queued"?now:0,now);
+        this.run("INSERT INTO booking_emails(appointment,view_token,recipient,client_origin,state,next_retry,updated_at,queued_at) VALUES(?,?,?,?,?,?,?,?)",id,lookupToken,storedEmail,clientOrigin,emailState,emailState==="queued"?now:0,now,emailState==="queued"?now:0);
       }
       return added;
     });
@@ -282,10 +295,24 @@ export class NuevaAgenda {
     this.broadcast();return this.bookingReply(this.row("SELECT * FROM appointments WHERE id=?",id),b,201);
   }
   mpFeatures(){const c=mpConfig(this.env);return {enabled:!!c,mode:c?.mode||"disabled"}}
+  selectedMailConfig(){
+    const provider=selectedEmailProvider(this.env);
+    const cfg=provider==="brevo"?brevoConfig(this.env):provider===GOOGLE_PROVIDER?googleMailConfig(this.env):null;
+    return cfg?{...cfg,provider}:null;
+  }
   emailFeatures(){
-    const apiKey=typeof this.env?.BREVO_API_KEY==="string"&&this.env.BREVO_API_KEY.trim().length>=16;
-    const senderEmail=typeof this.env?.BREVO_SENDER_EMAIL==="string"&&emailOK(this.env.BREVO_SENDER_EMAIL.trim());
-    return {enabled:!!brevoConfig(this.env),apiKey,senderEmail};
+    const provider=selectedEmailProvider(this.env);
+    const apiKey=provider===GOOGLE_PROVIDER?googleMailSecretOK(this.env?.GOOGLE_MAIL_SHARED_SECRET):provider==="brevo"&&typeof this.env?.BREVO_API_KEY==="string"&&this.env.BREVO_API_KEY.trim().length>=16;
+    const senderEmail=provider===GOOGLE_PROVIDER?!!googleMailURL(this.env?.GOOGLE_MAIL_WEBAPP_URL):provider==="brevo"&&typeof this.env?.BREVO_SENDER_EMAIL==="string"&&emailOK(this.env.BREVO_SENDER_EMAIL.trim());
+    return {enabled:!!this.selectedMailConfig(),apiKey:!!apiKey,senderEmail:!!senderEmail,provider};
+  }
+  googleBacklogEligible(appt,mail,now){
+    const queuedAt=mail.queued_at||appt.created||0;
+    return queuedAt>0&&queuedAt>now-GOOGLE_BACKLOG_MS&&(appt.day>today()||(appt.day===today()&&appt.start>minuteNow()));
+  }
+  googleCooldown(){return this.row("SELECT not_before FROM email_provider_limits WHERE provider=?",GOOGLE_PROVIDER)?.not_before||0}
+  pauseGoogleQuota(until){
+    this.run("INSERT INTO email_provider_limits VALUES(?,?) ON CONFLICT(provider) DO UPDATE SET not_before=MAX(not_before,excluded.not_before)",GOOGLE_PROVIDER,until);
   }
   mpInfo(id){return this.row("SELECT * FROM mp_orders WHERE appointment=?",id)}
   canConfirmAppointment(appt){
@@ -428,10 +455,24 @@ export class NuevaAgenda {
         this.run("UPDATE booking_emails SET state='ambiguous',ambiguous_since=CASE WHEN ambiguous_since>0 THEN ambiguous_since ELSE COALESCE(NULLIF(idem_started_at,0),updated_at) END WHERE state='sending' AND updated_at<=? AND next_retry>0 AND next_retry<=?",now-60000,now);
         this.run("UPDATE booking_emails SET state='ambiguous_halted',last_error='turno_no_confirmado',next_retry=0,updated_at=? WHERE next_retry>0 AND state='ambiguous' AND (recipient='' OR NOT EXISTS (SELECT 1 FROM appointments t WHERE t.id=booking_emails.appointment AND t.status='booked') OR EXISTS (SELECT 1 FROM mp_orders m WHERE m.appointment=booking_emails.appointment AND m.mode='test'))",now);
         this.run("UPDATE booking_emails SET next_retry=0 WHERE state='failed' AND attempts>=6 AND next_retry>0");
-        if(!brevoConfig(this.env)){
+        const cfg=this.selectedMailConfig();
+        if(!cfg){
           // One bounded operation, not one provider/config check per queued email.
           this.run("UPDATE booking_emails SET last_error='config_pendiente',next_retry=?,updated_at=? WHERE next_retry>0 AND next_retry<=? AND state IN ('queued','failed','ambiguous')",now+300000,now,now);
           break;
+        }
+        // Never silently switch an attempted message to another provider. Keep it
+        // pending for when its original provider is selected again (or owner review).
+        this.run("UPDATE booking_emails SET last_error='proveedor_original_pendiente',next_retry=? WHERE next_retry>0 AND next_retry<=? AND state IN ('queued','failed','ambiguous') AND provider<>'' AND provider<>?",now+300000,now,cfg.provider);
+        if(cfg.provider===GOOGLE_PROVIDER){
+          // Activation must not flood people with old confirmations. Preserve the whole
+          // row for manual review; do not send past appointments or old backlog.
+          this.run("UPDATE booking_emails SET state=CASE WHEN state='ambiguous' THEN 'ambiguous_halted' ELSE 'queued' END,last_error='backlog_revisar',next_retry=0,updated_at=? WHERE next_retry>0 AND next_retry<=? AND state IN ('queued','failed','ambiguous') AND provider IN ('',?) AND (queued_at<=? OR EXISTS (SELECT 1 FROM appointments t WHERE t.id=booking_emails.appointment AND (t.day<? OR (t.day=? AND t.start<=?))))",now,now,GOOGLE_PROVIDER,now-GOOGLE_BACKLOG_MS,today(),today(),minuteNow());
+          const until=this.googleCooldown();
+          if(until>now){
+            this.run("UPDATE booking_emails SET next_retry=?,last_error='google_cuota_agotada' WHERE next_retry>0 AND next_retry<=? AND state IN ('queued','failed','ambiguous') AND provider IN ('',?)",until,now,GOOGLE_PROVIDER);
+            break;
+          }
         }
         const due=this.rows("SELECT appointment FROM booking_emails WHERE next_retry>0 AND next_retry<=? AND state IN ('queued','failed','ambiguous') ORDER BY next_retry,appointment LIMIT ?",now,Math.min(MAIL_CONCURRENCY,MAIL_DRAIN_LIMIT-processed));
         if(!due.length)break;
@@ -448,7 +489,7 @@ export class NuevaAgenda {
   }
   async dispatchEmail(apptId){
     const now=Date.now();
-    const cfg=brevoConfig(this.env);
+    const cfg=this.selectedMailConfig();
     if(!cfg){
       const appt=this.row("SELECT status FROM appointments WHERE id=?",apptId),mail=this.mailInfo(apptId);
       if(appt?.status==="booked"&&this.mpInfo(apptId)?.mode!=="test"&&mail?.recipient&&["queued","failed","ambiguous"].includes(mail.state)){
@@ -464,6 +505,20 @@ export class NuevaAgenda {
       const mail=this.mailInfo(apptId);
       if(!appt||!mail||!mail.recipient||appt.status!=="booked"||this.mpInfo(apptId)?.mode==="test"||["sent","permanent_error","ambiguous_halted"].includes(mail.state))return null;
       if(mail.state==="sending"&&now-mail.updated_at<60000)return null;
+      if(mail.state==="queued"&&mail.next_retry<=0)return null;
+      const pinned=mail.provider||"";
+      if(pinned&&pinned!==cfg.provider){
+        this.run("UPDATE booking_emails SET last_error='proveedor_original_pendiente',next_retry=? WHERE appointment=? AND state IN ('queued','failed','ambiguous') AND next_retry>0",now+300000,apptId);
+        return null;
+      }
+      const google=cfg.provider===GOOGLE_PROVIDER;
+      if(google&&!this.googleBacklogEligible(appt,mail,now)){
+        this.run("UPDATE booking_emails SET state=CASE WHEN state IN ('ambiguous','sending') THEN 'ambiguous_halted' ELSE 'queued' END,last_error='backlog_revisar',next_retry=0,updated_at=? WHERE appointment=?",now,apptId);
+        return null;
+      }
+      if(google&&this.googleCooldown()>now){
+        this.run("UPDATE booking_emails SET last_error='google_cuota_agotada',next_retry=? WHERE appointment=? AND next_retry>0",this.googleCooldown(),apptId);return null;
+      }
       if(mail.state==="failed"&&(mail.attempts>=6||mail.next_retry>now))return null;
       if(mail.state==="ambiguous"&&mail.next_retry>now)return null;
       const wasSendingCrash=mail.state==="sending"&&now-mail.updated_at>=60000;
@@ -472,18 +527,33 @@ export class NuevaAgenda {
       if(hasAmbiguity){
         // Never rotate the idempotency key after any ambiguous send attempt.
         ambiguousSince=ambiguousSince||idemStartedAt||mail.updated_at||now;
-      }else if(!idempotencyKey||!idemStartedAt||(now-idemStartedAt)>=BREVO_IDEMPOTENCY_WINDOW_MS){
+      }else if(!idempotencyKey||!idemStartedAt||!google&&(now-idemStartedAt)>=BREVO_IDEMPOTENCY_WINDOW_MS){
         idempotencyKey=crypto.randomUUID();idemStartedAt=now;
       }
+      if(google){
+        // Apps Script uses its own durable idempotency ledger. Never rotate its ID,
+        // even after a definite pre-send failure, and never invent one after uncertainty.
+        if(hasAmbiguity&&(!uuid(idempotencyKey)||!idemStartedAt||mail.attempts>=8||now-(idemStartedAt||ambiguousSince)>=GOOGLE_AMBIGUOUS_MS)){
+          this.run("UPDATE booking_emails SET state='ambiguous_halted',last_error='google_envio_incierto_revisar',next_retry=0,updated_at=? WHERE appointment=?",now,apptId);return null;
+        }
+        this.run("DELETE FROM google_mail_usage WHERE attempted_at<=?",now-GOOGLE_ROLLING_MS);
+        if(!this.row("SELECT 1 FROM google_mail_usage WHERE id=?",idempotencyKey)){
+          const usage=this.row("SELECT COUNT(*) AS n,MIN(attempted_at) AS oldest FROM google_mail_usage");
+          if(usage.n>=GOOGLE_DAILY_LIMIT){
+            this.run("UPDATE booking_emails SET last_error='google_cuota_local',next_retry=? WHERE appointment=?",Math.max(now+1000,usage.oldest+GOOGLE_ROLLING_MS),apptId);return null;
+          }
+          this.run("INSERT INTO google_mail_usage VALUES(?,?)",idempotencyKey,now);
+        }
+      }
       const nextAttempts=mail.attempts+1;
-      const changed=this.run("UPDATE booking_emails SET state='sending',attempts=?,idempotency_key=?,idem_started_at=?,ambiguous_since=?,updated_at=?,next_retry=? WHERE appointment=? AND state IN ('queued','failed','sending','ambiguous')",nextAttempts,idempotencyKey,idemStartedAt,ambiguousSince,now,now+90000,apptId);
+      const changed=this.run("UPDATE booking_emails SET state='sending',provider=?,attempts=?,idempotency_key=?,idem_started_at=?,ambiguous_since=?,updated_at=?,next_retry=? WHERE appointment=? AND state IN ('queued','failed','sending','ambiguous')",cfg.provider,nextAttempts,idempotencyKey,idemStartedAt,ambiguousSince,now,now+90000,apptId);
       if(!changed)return null;
-      return {appt,mail,attempts:nextAttempts,hasAmbiguity,idempotencyKey,idemStartedAt,ambiguousSince};
+      return {appt,mail,attempts:nextAttempts,hasAmbiguity,idempotencyKey,idemStartedAt,ambiguousSince,google};
     });
     if(!claimed)return {skipped:true};
-    const {appt,mail,attempts,hasAmbiguity,idempotencyKey,idemStartedAt,ambiguousSince}=claimed;
+    const {appt,mail,attempts,hasAmbiguity,idempotencyKey,idemStartedAt,ambiguousSince,google}=claimed;
     const code=shortCode(appt.id);
-    if(hasAmbiguity){
+    if(hasAmbiguity&&!google){
       const rec=await reconcileBrevoEmail(cfg,{appointmentId:appt.id,toEmail:mail.recipient,subject:CONFIRMATION_SUBJECT,code,viewToken:mail.view_token,sinceMs:idemStartedAt||ambiguousSince});
       const recAt=Date.now();
       if(rec.state==="sent"){
@@ -507,11 +577,11 @@ export class NuevaAgenda {
     const barberName=this.staffInfo(appt.barber)?.name||"Barbero asignado";
     const clientOrigin=mail.client_origin||this.resolveClientOrigin("","",null);
     const tpl=buildConfirmationEmail({id:appt.id,code,customer:appt.customer,serviceName:appt.service_name,barberName,day:appt.day,start:appt.start,duration:appt.duration,viewToken:mail.view_token,clientOrigin});
-    const res=await sendBrevoEmail(cfg,{toEmail:mail.recipient,toName:appt.customer,...tpl,idempotencyKey,appointmentId:appt.id});
+    const res=google?await sendGoogleAppsScriptEmail(cfg,{id:idempotencyKey,toEmail:mail.recipient,...tpl}):await sendBrevoEmail(cfg,{toEmail:mail.recipient,toName:appt.customer,...tpl,idempotencyKey,appointmentId:appt.id});
     const doneAt=Date.now();
     if(res.ok){
       let finalMsgId=res.messageId||"";
-      if(res.deduplicated&&!finalMsgId){
+      if(!google&&res.deduplicated&&!finalMsgId){
         const recAfter=await reconcileBrevoEmail(cfg,{appointmentId:appt.id,toEmail:mail.recipient,subject:CONFIRMATION_SUBJECT,code,viewToken:mail.view_token,sinceMs:idemStartedAt||doneAt});
         if(recAfter.state==="sent"&&recAfter.messageId)finalMsgId=recAfter.messageId;
       }
@@ -521,14 +591,23 @@ export class NuevaAgenda {
       return {sent:true};
     }
     console.warn("santino-email",res.reason);
-    if(res.permanent){
+    if(google&&res.quota){
+      // Provider quota resets on Google's schedule, not necessarily local midnight.
+      // Cool down the whole provider and avoid consuming the retry budget on quota.
+      const retry=doneAt+GOOGLE_QUOTA_BACKOFF_MS;this.pauseGoogleQuota(retry);
+      this.run("UPDATE booking_emails SET state=?,attempts=MAX(0,attempts-1),last_error=?,next_retry=?,updated_at=? WHERE appointment=? AND state='sending'",hasAmbiguity?"ambiguous":"queued",res.reason,retry,doneAt,apptId);
+    }else if(google&&(res.halt||res.permanent&&hasAmbiguity)){
+      this.run("UPDATE booking_emails SET state='ambiguous_halted',last_error='google_envio_incierto_revisar',ambiguous_since=?,next_retry=0,updated_at=? WHERE appointment=? AND state='sending'",ambiguousSince||idemStartedAt||doneAt,doneAt,apptId);
+    }else if(google&&res.reason==="google_config_pendiente"){
+      this.run("UPDATE booking_emails SET state=?,attempts=MAX(0,attempts-1),last_error=?,next_retry=?,updated_at=? WHERE appointment=? AND state='sending'",hasAmbiguity?"ambiguous":"queued",res.reason,doneAt+300000,doneAt,apptId);
+    }else if(res.permanent){
       this.run("UPDATE booking_emails SET state='permanent_error',last_error=?,next_retry=0,updated_at=? WHERE appointment=? AND state='sending'",res.reason,doneAt,apptId);
     }else if(res.ambiguous||hasAmbiguity){
       const ambDelay=attempts<=1?30000:120000;
       this.run("UPDATE booking_emails SET state='ambiguous',ambiguous_since=?,last_error=?,next_retry=?,updated_at=? WHERE appointment=? AND state='sending'",ambiguousSince||idemStartedAt||doneAt,res.reason,doneAt+ambDelay,doneAt,apptId);
     }else{
-      const backoffs=[30000,120000,600000,1800000,7200000];
-      const delay=backoffs[Math.min(Math.max(0,attempts-1),backoffs.length-1)];
+      const backoffs=google&&res.reason==="google_ocupado"?[5000,10000,30000,120000,600000]:[30000,120000,600000,1800000,7200000];
+      const delay=Math.max(res.retryAfterMs||0,backoffs[Math.min(Math.max(0,attempts-1),backoffs.length-1)]);
       const retryAt=attempts<6?doneAt+delay:0;
       this.run("UPDATE booking_emails SET state='failed',last_error=?,next_retry=?,updated_at=? WHERE appointment=? AND state='sending'",res.reason,retryAt,doneAt,apptId);
     }
@@ -706,7 +785,7 @@ export class NuevaAgenda {
         }else if((appt.status==="pending"||appt.status==="expired")&&this.canConfirmAppointment(appt)){
           state="paid";captured=current.amount;review=0;
           this.run("UPDATE appointments SET status='booked',paid=?,expires=0,version=version+1 WHERE id=?",current.amount,t.id);
-          this.run("UPDATE booking_emails SET state='queued',next_retry=?,updated_at=? WHERE appointment=? AND recipient<>'' AND state='idle'",now,now,t.id);
+          this.run("UPDATE booking_emails SET state='queued',next_retry=?,updated_at=?,queued_at=? WHERE appointment=? AND recipient<>'' AND state='idle'",now,now,now,t.id);
           shouldSendEmail=true;
         }else{
           state="review";captured=current.amount;review=1;
@@ -1157,7 +1236,7 @@ export class NuevaAgenda {
           const updated=this.ctx.storage.transactionSync(()=>{
             const changed=this.run("UPDATE appointments SET status=?,expires=0,version=version+1 WHERE id=? AND version=?",p.status,t.id,t.version);
             if(changed&&t.status==="pending"&&p.status==="booked"){
-              enqueueEmail=this.run("UPDATE booking_emails SET state='queued',next_retry=?,updated_at=? WHERE appointment=? AND recipient<>'' AND state='idle'",Date.now(),Date.now(),t.id)>0;
+              enqueueEmail=this.run("UPDATE booking_emails SET state='queued',next_retry=?,updated_at=?,queued_at=? WHERE appointment=? AND recipient<>'' AND state='idle'",Date.now(),Date.now(),Date.now(),t.id)>0;
             }
             return changed;
           });

@@ -120,7 +120,7 @@ export function buildConfirmationEmail({ id, code, customer, serviceName, barber
   const durStr = `${duration} min`;
   const viewUrl = origin ? `${origin}/?turno=${encodeURIComponent(viewToken)}` : MAPS_URL;
   const logoUrl = origin ? `${origin}/assets/logo.jpg` : "";
-  const salonUrl = origin ? `${origin}/assets/salon.jpg` : "";
+  const editorialUrl = "https://santinos-nueva.s15472173.workers.dev/assets/email-tools.jpg";
   const cal = calendarData({ id, code, serviceName, barberName, day, start, duration, viewToken, clientOrigin: origin });
 
   const safeCustomer = escHTML(customer);
@@ -134,8 +134,8 @@ export function buildConfirmationEmail({ id, code, customer, serviceName, barber
 
   const row = (label, value, highlight = false) => `
     <tr>
-      <td style="padding:11px 0;border-bottom:1px solid #28241a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:12px;letter-spacing:0.12em;text-transform:uppercase;color:#b8b2a6;vertical-align:top;">${label}</td>
-      <td align="right" style="padding:11px 0 11px 12px;border-bottom:1px solid #28241a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:${highlight ? "16px" : "15px"};font-weight:${highlight ? "700" : "600"};color:${highlight ? "#c8ff3d" : "#f5f2eb"};vertical-align:top;${highlight ? "letter-spacing:0.06em;" : ""}">${value}</td>
+      <td style="padding:11px 0;border-bottom:1px solid #28241a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:13px;letter-spacing:0.06em;text-transform:uppercase;color:#b8b2a6;vertical-align:top;">${label}</td>
+      <td align="right" style="padding:11px 0 11px 12px;border-bottom:1px solid #28241a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:${highlight ? "18px" : "16px"};font-weight:${highlight ? "700" : "600"};color:${highlight ? "#c8ff3d" : "#f5f2eb"};vertical-align:top;${highlight ? "letter-spacing:0.06em;" : ""}">${value}</td>
     </tr>`;
 
   const htmlContent = `<!DOCTYPE html>
@@ -163,19 +163,13 @@ export function buildConfirmationEmail({ id, code, customer, serviceName, barber
               </div>
             </td>
           </tr>
-          ${salonUrl ? `
-          <tr>
-            <td style="padding:18px 24px 0 24px;">
-              <img src="${escHTML(salonUrl)}" width="532" alt="Salón de Santino’s Barbería en Av. Pellegrini 1648, Rosario" style="display:block;width:100%;max-width:532px;height:auto;border:1px solid #2b281c;border-radius:12px;color:#e8e5df;font-family:Arial,Helvetica,sans-serif;font-size:13px;" />
-            </td>
-          </tr>` : ""}
           <tr>
             <td style="padding:24px 24px 8px 24px;">
-              <h1 style="margin:0 0 10px 0;font-family:Impact,'Arial Narrow','Segoe UI',Arial,sans-serif;font-size:30px;line-height:1.1;font-weight:400;letter-spacing:0.02em;text-transform:uppercase;color:#f5f2eb;">
+              <h1 style="margin:0 0 10px 0;font-family:Impact,'Arial Narrow','Segoe UI',Arial,sans-serif;font-size:34px;line-height:1.12;font-weight:700;letter-spacing:0.02em;text-transform:uppercase;color:#f5f2eb;">
                 ¡Tu turno está <span style="color:#c8ff3d;">confirmado!</span>
               </h1>
               <p style="margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:16px;line-height:1.6;color:#e8e5df;">
-                Hola, <strong style="color:#f5f2eb;">${safeCustomer}</strong>: te esperamos en Santino’s. Acá tenés los datos de tu reserva.
+                ¡Hola, <strong style="color:#f5f2eb;">${safeCustomer}</strong>! Te esperamos en Santino’s. Tu próximo corte ya tiene fecha.
               </p>
             </td>
           </tr>
@@ -193,8 +187,8 @@ export function buildConfirmationEmail({ id, code, customer, serviceName, barber
                       ${row("Hora", safeHour)}
                       ${row("Duración", safeDuration)}
                       <tr>
-                        <td style="padding:11px 0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:12px;letter-spacing:0.12em;text-transform:uppercase;color:#b8b2a6;vertical-align:top;">Dirección</td>
-                        <td align="right" style="padding:11px 0 11px 12px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:15px;font-weight:600;color:#f5f2eb;vertical-align:top;">${safeAddr}</td>
+                        <td style="padding:11px 0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:13px;letter-spacing:0.06em;text-transform:uppercase;color:#b8b2a6;vertical-align:top;">Dirección</td>
+                        <td align="right" style="padding:11px 0 11px 12px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:16px;font-weight:600;color:#f5f2eb;vertical-align:top;">${safeAddr}</td>
                       </tr>
                     </table>
                   </td>
@@ -250,6 +244,12 @@ export function buildConfirmationEmail({ id, code, customer, serviceName, barber
               <a href="${escHTML(MAPS_URL)}" target="_blank" style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:14px;font-weight:600;color:#c8ff3d;text-decoration:underline;">
                 Cómo llegar · Google Maps (${safeAddr})
               </a>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:4px 24px 18px 24px;">
+              <img src="${escHTML(editorialUrl)}" width="532" alt="Fotografía editorial de herramientas de barbería" style="display:block;width:100%;max-width:532px;height:auto;border:0;border-radius:12px;">
+              <p style="margin:8px 0 0;font-family:Arial,sans-serif;font-size:12px;color:#b8b2a6;letter-spacing:0.08em;">ESTILO. PRECISIÓN. SANTINO’S.</p>
             </td>
           </tr>
           <tr>
