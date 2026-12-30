@@ -1560,3 +1560,114 @@ await test("Booking quota: a visit still underway today counts until its schedul
  db.prepare("UPDATE appointments SET start=?,duration=1 WHERE id=?").run(minute-1,first.reference);
  assert.equal((await send(780,"198.51.100.84")).status,201);
 });
+
+await test("Owner archive: only terminal unpaid rows, reversible, records & totals stay, staff denied",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie),day=h.nextOpenDay(3);
+ const body={barber,service:"corte",day,start:600,customer:"Archive fixture",phone:"3415550126",request_id:crypto.randomUUID()};
+ const v=await (await h.call("client","/api/request",{method:"POST",body})).json();
+ const db=h.storage.db;
+ const version=()=>db.prepare("SELECT version FROM appointments WHERE id=?").get(v.reference).version;
+ const act=(action,extra={})=>h.call("owner","/api/appointment",{method:"POST",cookie,body:{id:v.reference,version:version(),action,...extra}});
+ assert.equal((await act("archive")).status,409);
+ assert.equal((await act("state",{status:"cancelled"})).status,200);
+ const oldVersion=version();
+ assert.equal((await h.call("owner","/api/appointment",{method:"POST",body:{id:v.reference,version:oldVersion,action:"archive"}})).status,401);
+ const staffLogin=await serve(new Request(OWNER_ORIGIN+"/api/login",{method:"POST",headers:{Origin:OWNER_ORIGIN,"Content-Type":"application/json","cf-connecting-ip":"203.0.113.111"},body:JSON.stringify({role:"staff",barber,password:"test-barber-password-2026"})}),h.env,"staff","<html>staff</html>");
+ const staffCookie=staffLogin.headers.get("set-cookie").split(";")[0];
+ const staffAction=await serve(new Request(OWNER_ORIGIN+"/api/appointment",{method:"POST",headers:{Origin:OWNER_ORIGIN,"Content-Type":"application/json",Cookie:staffCookie},body:JSON.stringify({id:v.reference,version:oldVersion,action:"archive"})}),h.env,"staff","<html>staff</html>");
+ assert.equal(staffAction.status,403);
+ assert.equal((await act("archive")).status,200);
+ const snapshot=await (await h.call("owner","/api/dashboard?from="+day+"&to="+day,{cookie})).json();
+ assert.equal(snapshot.turns.length,1);assert(snapshot.turns[0].archived_at>0);
+ assert.equal(snapshot.turns[0].status,"cancelled");assert.equal(snapshot.turns[0].archive_block,"");
+ assert.equal(db.prepare("SELECT COUNT(*) n FROM booking_emails WHERE appointment=?").get(v.reference).n,1);
+ assert.equal((await act("restore",{version:oldVersion})).status,409);
+ assert.equal((await act("restore")).status,200);
+ assert.equal(db.prepare("SELECT archived_at FROM appointments WHERE id=?").get(v.reference).archived_at,0);
+ db.prepare("UPDATE appointments SET status='expired',paid=100 WHERE id=?").run(v.reference);
+ assert.equal((await act("archive")).status,409);
+ db.prepare("UPDATE appointments SET paid=0 WHERE id=?").run(v.reference);
+ assert.equal((await act("archive")).status,200);
+});
+
+await test("Owner payment verification: recover unknown order by read-only search; no POST even after expiry; unpaid archival and late payment restores",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie),day=h.nextOpenDay(3);
+ mpDropCreateResponseAfterAccept=true;
+ const r=await h.call("client","/api/mp/start",{method:"POST",body:{barber,service:"corte",day,start:660,customer:"Fixture",phone:"3415550127",email:"archive@example.com",request_id:crypto.randomUUID()}});
+ assert.equal(r.status,202);const v=await r.json();
+ const db=h.storage.db,oid=[...mpOrders.keys()][0];
+ db.prepare("UPDATE appointments SET expires=? WHERE id=?").run(Date.now()-60000,v.reference);
+ const version=()=>db.prepare("SELECT version FROM appointments WHERE id=?").get(v.reference).version;
+ const archive=()=>h.call("owner","/api/appointment",{method:"POST",cookie,body:{id:v.reference,version:version(),action:"archive"}});
+ const check=()=>h.call("owner","/api/mp/check",{method:"POST",cookie,body:{id:v.reference}});
+ assert.equal((await archive()).status,409);
+ mpSearchReturnEmpty=true;let before=mpCalls.length;
+ const absent=await check();assert.equal(absent.status,409);assert.match((await absent.json()).error,/no encontró.*no confirma/);
+ assert(mpCalls.slice(before).every(c=>c.method==="GET"));
+ mpSearchReturnEmpty=false;mpForceNetworkError=true;
+ assert.equal((await check()).status,503);mpForceNetworkError=false;
+ before=mpCalls.length;
+ const found=await check();assert.equal(found.status,200);assert.equal((await found.json()).state,"checkout");
+ assert(mpCalls.slice(before).some(c=>c.path==="/v1/orders"));assert(mpCalls.slice(before).every(c=>c.method==="GET"));
+ assert.equal(db.prepare("SELECT order_id FROM mp_orders WHERE appointment=?").get(v.reference).order_id,oid);
+ // Even terminal order with possible partial money cannot be archived.
+ const order=mpOrders.get(oid);order.status="canceled";order.status_detail="canceled";order.total_paid_amount="1000.00";order.last_updated_date=new Date(Date.now()+1000).toISOString();
+ assert.equal((await check()).status,200);assert.equal((await archive()).status,409);
+ order.total_paid_amount="0.00";order.last_updated_date=new Date(Date.now()+2000).toISOString();
+ assert.equal((await check()).status,200);
+ assert.equal((await archive()).status,200);
+ assert.equal(db.prepare("SELECT COUNT(*) n FROM mp_orders WHERE appointment=?").get(v.reference).n,1);
+ // Verified late capture: business rule leaves cancelled/expired conflict in
+ // review or reactivates if available; either way archive must clear.
+ order.status="processed";order.status_detail="accredited";order.total_paid_amount="20000.00";order.last_updated_date=new Date(Date.now()+3000).toISOString();
+ await h.sendMPWebhook(oid);
+ assert.equal(db.prepare("SELECT archived_at FROM appointments WHERE id=?").get(v.reference).archived_at,0);
+ const m=db.prepare("SELECT state,captured FROM mp_orders WHERE appointment=?").get(v.reference);
+ assert.equal(m.captured,20000);assert(["paid","review"].includes(m.state));
+});
+
+await test("Owner archive UI: actual owner entry point exposes mobile-width control and check without order",async()=>{
+ const h=createHarness();
+ const page=await ownerWorker.fetch(new Request(OWNER_ORIGIN),h.env);
+ assert.equal(page.status,200);const html=await page.text();
+ assert(html.includes('id="archive-view"'));assert(html.includes('Mostrar solo turnos archivados'));
+ assert(html.includes("Archivar turno"));assert(html.includes("Restaurar"));assert(html.includes("const check=isOwner&&t.mp_state?"));
+ assert(html.includes("Orden sin localizar; buscar por referencia interna."));
+ assert(/min-height:44px[^"]*" hidden><input type="checkbox" id="archive-view"/.test(html));
+ const {Script}=await import("node:vm");
+ for(const match of html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g))if(match[1].trim())new Script(match[1]);
+});
+
+await test("Owner mail diagnostics: full saved address and acceptance timestamp private to owner, no raw errors; inbox never promised",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie),day=h.nextOpenDay(3);
+ const recipient="mail-fixture@example.invalid";
+ const body={barber,service:"corte",day,start:600,customer:"Mail fixture",phone:"3415550129",email:recipient,request_id:crypto.randomUUID()};
+ const response=await h.call("client","/api/request",{method:"POST",body});assert.equal(response.status,201);const v=await response.json();
+ const db=h.storage.db;
+ const sentAt=Date.now();
+ db.prepare("UPDATE booking_emails SET state='sent',provider='google_apps_script',sent_at=?,last_error='synthetic-internal-error',message_id='synthetic-provider-id' WHERE appointment=?").run(sentAt,v.reference);
+ const dashboard=()=>h.call("owner","/api/dashboard?from="+day+"&to="+day,{cookie});
+ const row=(await (await dashboard()).json()).turns[0];
+ assert.equal(row.mail_delivery.contact_email,recipient);
+ assert.equal(row.mail_delivery.accepted_at,sentAt);
+ assert.equal(row.mail_delivery.state,"accepted");
+ assert.match(row.mail_delivery.label,/recepción no verificada/);
+ assert(!JSON.stringify(row).includes("synthetic-internal-error"));
+ assert(!JSON.stringify(row).includes("synthetic-provider-id"));
+ const staffLogin=await serve(new Request(OWNER_ORIGIN+"/api/login",{method:"POST",headers:{Origin:OWNER_ORIGIN,"Content-Type":"application/json","cf-connecting-ip":"203.0.113.111"},body:JSON.stringify({role:"staff",barber,password:"test-barber-password-2026"})}),h.env,"staff","<html>staff</html>");
+ const staffCookie=staffLogin.headers.get("set-cookie").split(";")[0];
+ const staffResponse=await serve(new Request(OWNER_ORIGIN+"/api/dashboard?from="+day+"&to="+day,{headers:{Cookie:staffCookie}}),h.env,"staff","<html>staff</html>");
+ const staffRow=(await staffResponse.json()).turns[0];
+ assert(!("mail_delivery" in staffRow));assert(!JSON.stringify(staffRow).includes(recipient));
+ const ownLookup=await h.call("client","/api/booking",{method:"POST",body:{lookup:v.lookup}});
+ assert.equal(ownLookup.status,200);const lookup=await ownLookup.text();assert(!lookup.includes("mail_delivery")&&!lookup.includes(recipient));
+ const pub=await (await h.call("client","/api/public")).text();assert(!pub.includes(recipient)&&!pub.includes("mail_delivery"));
+ const next=Date.now()+60000;
+ for(const [state,retry,expected] of [["queued",next,"queued"],["failed",next,"retry"],["failed",0,"failed"],["ambiguous_halted",0,"ambiguous"]]){
+   db.prepare("UPDATE booking_emails SET state=?,next_retry=?,last_error='synthetic-internal-error' WHERE appointment=?").run(state,retry,v.reference);
+   const m=(await (await dashboard()).json()).turns[0].mail_delivery;
+   assert.equal(m.state,expected);assert.equal(m.accepted_at,null);assert(!JSON.stringify(m).includes("synthetic-internal-error"));
+ }
+ const page=await (await ownerWorker.fetch(new Request(OWNER_ORIGIN),h.env)).text();
+ assert(page.includes("E(mailInfo.contact_email)"));assert(page.includes("mailInfo.accepted_at"));assert(page.includes("overflow-wrap:anywhere"));
+});
