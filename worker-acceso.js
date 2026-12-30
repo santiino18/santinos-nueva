@@ -1,3 +1,5 @@
+import {ownerMailDelivery,ownerMailPage} from "./owner-mail-status.js";
+import {archiveBlock,ownerArchivePage,verifiedUnpaidOrder} from "./owner-archive.js";
 import {ACTIVE_BOOKING_LIMIT,bookingPhoneKeys,sameBookingPhone} from "./booking-limit.js";
 import {selectedEmailProvider,googleMailConfig,googleMailSecretOK,googleMailURL,sendGoogleAppsScriptEmail,GOOGLE_PROVIDER,GOOGLE_DAILY_LIMIT,GOOGLE_ROLLING_MS,GOOGLE_BACKLOG_MS,GOOGLE_AMBIGUOUS_MS,GOOGLE_QUOTA_BACKOFF_MS} from "./google-mail.js";
 import {closureReason,closuresBetween} from "./closures.js";
@@ -110,12 +112,12 @@ async function derive(pass,salt){
  return salt+":"+hex(input);
 }
 async function proof(secret,raw){const key=await crypto.subtle.importKey("raw",enc.encode(secret),{name:"HMAC",hash:"SHA-256"},false,["sign"]);return hex(await crypto.subtle.sign("HMAC",key,enc.encode("santino-nueva:"+raw)))}
-const ownerPage=ownerHTML.replace(
+const ownerPage=ownerMailPage(ownerArchivePage(ownerHTML.replace(
     'if(isOwner&&t.status==="done")return locked||paid||["refunded","charged_back"].includes(t.mp_state)?check:action(t.paid?"Editar cobro":"Registrar cobro",t.id,"paid",t.version,"shine");',
     'if(isOwner&&t.status==="done")return (locked||paid||["refunded","charged_back"].includes(t.mp_state)?check:action(t.paid?"Editar cobro":"Registrar cobro",t.id,"paid",t.version,"shine"))+(t.mp_mode!=="test"?\'<button type="button" class="btn small" data-review-link="\'+E(t.id)+\'">Enlace de opinión</button>\':"");'
   ).replace('</section><footer class="barfooter">',ownerReviewsHTML+'</section><footer class="barfooter">')
   .replace('async function loadSlots(){bookServices();','async function loadSlots(){note("book-error","");bookServices();')
-  .replace('a.slots.length?"Elegí horario":"Sin disponibilidad")','a.slots.length?"Elegí horario":a.closure?"Fecha cerrada":"Sin disponibilidad");note("book-error",a.closure?"Cerrado: "+a.closure:"")');
+  .replace('a.slots.length?"Elegí horario":"Sin disponibilidad")','a.slots.length?"Elegí horario":a.closure?"Fecha cerrada":"Sin disponibilidad");note("book-error",a.closure?"Cerrado: "+a.closure:"")')));
 export default {fetch(req,env){
   if(!validSecret(env.OWNER_PASSWORD))return error("El dueño todavía no habilitó la agenda.",503);
   return serve(req,env,"owner",ownerPage);
@@ -141,6 +143,7 @@ export class NuevaAgenda {
     const columns=this.rows("PRAGMA table_info(appointments)");
     if(!columns.some(c=>c.name==="request_choice"))this.sql.exec("ALTER TABLE appointments ADD COLUMN request_choice TEXT");
     if(!columns.some(c=>c.name==="request_key"))this.sql.exec("ALTER TABLE appointments ADD COLUMN request_key TEXT");
+    if(!columns.some(c=>c.name==="archived_at"))this.sql.exec("ALTER TABLE appointments ADD COLUMN archived_at INTEGER NOT NULL DEFAULT 0");
     this.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS appointment_request_key ON appointments(request_key) WHERE request_key IS NOT NULL");
     this.sql.exec("CREATE TABLE IF NOT EXISTS attendance(barber TEXT NOT NULL,day TEXT NOT NULL,started INTEGER NOT NULL DEFAULT 0,ended INTEGER NOT NULL DEFAULT 0,absent INTEGER NOT NULL DEFAULT 0,reason TEXT NOT NULL DEFAULT '',PRIMARY KEY(barber,day))");
     this.sql.exec("CREATE INDEX IF NOT EXISTS attendance_range ON attendance(day,barber)");
@@ -150,6 +153,11 @@ export class NuevaAgenda {
     const mpColumns=this.rows("PRAGMA table_info(mp_orders)");
     if(!mpColumns.some(c=>c.name==="payer_email"))this.sql.exec("ALTER TABLE mp_orders ADD COLUMN payer_email TEXT NOT NULL DEFAULT ''");
     if(!mpColumns.some(c=>c.name==="exp_handled"))this.sql.exec("ALTER TABLE mp_orders ADD COLUMN exp_handled INTEGER NOT NULL DEFAULT 0");
+    if(!mpColumns.some(c=>c.name==="archive_verified_unpaid"))this.sql.exec("ALTER TABLE mp_orders ADD COLUMN archive_verified_unpaid INTEGER NOT NULL DEFAULT 0");
+    // A payment that becomes uncertain after archival must immediately
+    // restore visibility. The underlying audit/ledger remains untouched.
+    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS unarchive_unsafe_payment AFTER UPDATE ON mp_orders WHEN NEW.review<>0 OR NEW.captured>0 OR NEW.state NOT IN ('cancelled','failed','expired') OR NOT ((NEW.state='failed' AND NEW.order_id IS NULL AND NEW.provider_status='rejected') OR (NEW.order_id IS NOT NULL AND NEW.archive_verified_unpaid=1 AND NEW.provider_status IN ('failed','canceled','expired'))) BEGIN UPDATE appointments SET archived_at=0,version=version+1 WHERE id=NEW.appointment AND archived_at>0; END`);
+    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS unarchive_changed_appointment AFTER UPDATE OF status,paid ON appointments WHEN NEW.status NOT IN ('cancelled','expired') OR NEW.paid>0 BEGIN UPDATE appointments SET archived_at=0,version=version+1 WHERE id=NEW.id AND archived_at>0; END`);
     // Additive table: persistent transactional email state, idempotency, retries, and public view token.
     this.sql.exec("CREATE TABLE IF NOT EXISTS booking_emails(appointment TEXT PRIMARY KEY, view_token TEXT UNIQUE NOT NULL, recipient TEXT NOT NULL DEFAULT '', client_origin TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'none', attempts INTEGER NOT NULL DEFAULT 0, message_id TEXT, last_error TEXT NOT NULL DEFAULT '', next_retry INTEGER NOT NULL DEFAULT 0, sent_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS booking_emails_retry ON booking_emails(next_retry)");
@@ -714,6 +722,38 @@ export class NuevaAgenda {
     // Never treat any 4xx (including 401/403) after an ambiguous creation as proof the order does not exist.
     return {ok:false,retry:true,status:postRes.status};
   }
+  async verifyOwnerPayment(m,cfg){
+    if(this.mpStarting.has(m.appointment)||this.mpChecks.has(m.appointment))return error("Todavía se está verificando este pago. Probá en unos segundos.",409);
+    // Owner's button is explicitly read-only on Mercado Pago: search/get only,
+    // never seal an idempotent create or send a cancel/refund request.
+    const task=Promise.resolve().then(async()=>{
+      let fresh=this.mpInfo(m.appointment);
+      const t=this.row("SELECT * FROM appointments WHERE id=?",m.appointment);
+      if(!fresh||!t||fresh.mode!==cfg.mode)return error("No hay un pago verificable con esta referencia.",409);
+      let orderId=fresh.order_id;
+      if(!orderId){
+        const search=await searchOrderByReference(cfg,t.id,fresh.created);
+        if(!search.ok)return error("Mercado Pago no respondió a la búsqueda. No se pudo verificar; probá más tarde.",503);
+        const matches=[...new Map(search.matches.filter(o=>o?.id).map(o=>[String(o.id).toUpperCase(),o])).values()];
+        if(!matches.length)return error("Mercado Pago no encontró una orden con esta referencia. Esto no confirma que no exista un cobro; mantené el turno en revisión.",409);
+        fresh=this.mpInfo(t.id);
+        if(matches.length!==1||!fresh||!verifiedOrder(matches[0],fresh,t))return error("No se encontró una única orden verificada. Revisá manualmente en Mercado Pago.",409);
+        orderId=matches[0].id;
+        // Keep the verified identity, but do not assert payment until GET reconciliation.
+        this.run("UPDATE mp_orders SET order_id=?,payer_email='' WHERE appointment=? AND order_id IS NULL",orderId,t.id);
+        fresh=this.mpInfo(t.id);
+      }
+      const result=await this.reconcileMP(orderId,cfg,fresh,{ownerCheck:true});
+      if(!result.checked)return error("Mercado Pago no confirmó el estado de esta orden. Probá más tarde.",503);
+      const final=this.mpInfo(t.id);
+      const labels={paid:"Pago acreditado y verificado.",checkout:"Orden encontrada; el pago aún está pendiente.",creating:"Orden localizada; la creación sigue en revisión.",processing:"Pago todavía en procesamiento.",review:"Orden consultada; requiere revisión manual.",failed:"Orden rechazada.",cancelled:"Orden cancelada.",expired:"Orden vencida.",refunded:"Orden reembolsada; revisá la devolución.",charged_back:"Se registró un contracargo; revisá el movimiento."};
+      return json({ok:true,state:final.state,review:!!final.review,message:final.review?"Orden consultada; el movimiento sigue requiriendo revisión manual.":labels[final.state]||"Orden consultada; revisá su estado."});
+    }).finally(()=>this.mpChecks.delete(m.appointment));
+    this.mpChecks.set(m.appointment,task.then(r=>({checked:r.ok,retry:!r.ok}),()=>({retry:true})));
+    const response=await task;
+    await this.scheduleMP();
+    return response;
+  }
   pollPayment(m,cfg,now=Date.now()){
     if(this.mpChecks.has(m.appointment))return this.mpChecks.get(m.appointment);
     if(this.mpStarting.has(m.appointment))return Promise.resolve({retry:true,inFlight:true});
@@ -775,6 +815,7 @@ export class NuevaAgenda {
     }
     const order=result.value,reference=String(order?.external_reference||"");
     if(!reference.startsWith("santino_")||!uuid(reference.slice(8)))return {ignored:true};
+    if(opts.ownerCheck&&(!known||reference!=="santino_"+known.appointment||String(order.id||"").toUpperCase()!==String(id).toUpperCase()))return {ignored:true};
     const m=this.mpInfo(reference.slice(8)),t=this.row("SELECT * FROM appointments WHERE id=?",reference.slice(8));
     if(!m||!t||m.mode!==cfg.mode)return {ignored:true};
     if(!verifiedOrder(order,m,t)){
@@ -846,9 +887,11 @@ export class NuevaAgenda {
       const rawDetail=detailOverride!==null?detailOverride:detail;
       const safeStatus=/^[a-z0-9_]{1,40}$/.test(status)?status:"unknown",safeDetail=/^[a-z0-9_]{1,60}$/.test(rawDetail)?rawDetail:"unknown";
       const expFlag=appt.expires>0&&appt.expires<=now?1:0;
-      changed=state!==current.state||captured!==current.captured||review!==current.review||safeDetail!==current.provider_detail;
-      this.run("UPDATE mp_orders SET order_id=?,state=?,captured=?,review=?,provider_status=?,provider_detail=?,payer_email='',exp_handled=CASE WHEN ? THEN 1 ELSE exp_handled END,provider_updated=?,last_checked=?,next_check=? WHERE appointment=?",order.id,state,captured,review,safeStatus,safeDetail,expFlag,stamp,now,next,t.id);
+      const archiveUnpaid=verifiedUnpaidOrder(order,amountCents)?1:0;
+      changed=state!==current.state||captured!==current.captured||review!==current.review||safeDetail!==current.provider_detail||archiveUnpaid!==current.archive_verified_unpaid;
+      this.run("UPDATE mp_orders SET order_id=?,state=?,captured=?,review=?,provider_status=?,provider_detail=?,payer_email='',exp_handled=CASE WHEN ? THEN 1 ELSE exp_handled END,provider_updated=?,last_checked=?,next_check=?,archive_verified_unpaid=? WHERE appointment=?",order.id,state,captured,review,safeStatus,safeDetail,expFlag,stamp,now,next,archiveUnpaid,t.id);
       if(changed)this.run("UPDATE appointments SET version=version+1 WHERE id=?",t.id);
+
     });
     if(shouldSendEmail)this.dispatchInBackground(t.id);
     if(changed)this.broadcast();
@@ -953,8 +996,8 @@ export class NuevaAgenda {
     const cal=calendarData({id:t.id,code:shortCode(t.id),serviceName:t.service_name,barberName,day:t.day,start:t.start,duration:t.duration,viewToken:turno,clientOrigin});
     return new Response(cal.ics,{status:200,headers:{"Content-Type":"text/calendar; charset=utf-8","Content-Disposition":'inline; filename="turno-santinos.ics"',"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer"}});
   }
-  mpFields(t,who){
-    const m=this.mpInfo(t.id),mail=this.mailInfo(t.id);
+  mpFields(t,who,mailSnapshot){
+    const m=this.mpInfo(t.id),mail=mailSnapshot===undefined?this.mailInfo(t.id):mailSnapshot;
     const extra={code:shortCode(t.id),email_sent:mail?.state==="sent",email_state:mail?.state||"none"};
     if(!m)return extra;
     return {...extra,mp_state:m.state,mp_mode:m.mode,mp_amount:m.captured,mp_review:!!m.review,mp_order:who.role==="owner"?m.order_id||null:undefined};
@@ -1150,7 +1193,7 @@ export class NuevaAgenda {
         if(!uuid(p.id)||!await this.permit(req,"mp-owner-check",15,60000))return error("Referencia inválida o demasiadas consultas.",429);
         const m=this.mpInfo(p.id),cfg=mpConfig(this.env);
         if(!m||!cfg||cfg.mode!==m.mode)return error("No hay una order verificable en el entorno actual.",409);
-        const r=await this.pollPayment(m,cfg,Date.now());await this.scheduleMP();return r.retry?error("Mercado Pago no respondió. Probá más tarde.",503):json({ok:true});
+        return await this.verifyOwnerPayment(m,cfg);
       }
       if(path==="/api/logout"&&req.method==="POST"){let c=readCookie(req);if(c)this.run("DELETE FROM sessions WHERE token=?",await hash(c));return json({ok:true},200,{"Set-Cookie":authCookie("",0)})}
       if(path==="/api/dashboard"&&req.method==="GET"){
@@ -1162,7 +1205,8 @@ export class NuevaAgenda {
         const shiftsToday=who.role==="owner"?this.rows("SELECT * FROM attendance WHERE day IN (?,?) OR (started>0 AND ended=0)",today(),addDays(today(),-1)):this.rows("SELECT * FROM attendance WHERE (day IN (?,?) OR (started>0 AND ended=0)) AND barber=?",today(),addDays(today(),-1),who.id);
         const currentTurns=who.role==="owner"?this.rows(`SELECT * FROM appointments WHERE day=? AND ${LIVE_APPT} ORDER BY start`,today()):this.rows(`SELECT * FROM appointments WHERE day=? AND barber=? AND ${LIVE_APPT} ORDER BY start`,today(),who.id);
         // The client only receives explicitly authorized records. Never expose the internal retry key.
-        const clean=({request_key,request_choice,...t})=>({...t,...this.mpFields(t,who)});
+        const ownerMail=who.role==="owner"?new Map(this.rows(`SELECT t.id,e.state,e.sent_at,e.next_retry,e.provider,e.last_error,e.recipient,(e.recipient<>'') AS has_recipient FROM appointments t JOIN booking_emails e ON e.appointment=t.id WHERE (t.day BETWEEN ? AND ? OR t.day=?) AND NOT EXISTS (SELECT 1 FROM mp_orders m WHERE m.appointment=t.id AND m.mode='test')`,from,to,today()).map(m=>[m.id,m])):null;
+        const clean=({request_key,request_choice,archived_at,...t})=>{const block=archiveBlock(t,this.mpInfo(t.id)),mail=ownerMail?ownerMail.get(t.id)||null:undefined;return {...t,...this.mpFields(t,who,mail),...(who.role==="owner"?{archived_at:block?0:archived_at,archive_block:block,mail_delivery:ownerMailDelivery(mail)}:{} )}};
         const mpAlerts=who.role==="owner"?this.rows("SELECT m.appointment AS id,m.state,m.mode,m.amount,m.captured,m.order_id,m.provider_detail,t.day,t.start,t.service_name FROM mp_orders m JOIN appointments t ON t.id=m.appointment WHERE m.mode<>'test' AND (m.review=1 OR (t.status='expired' AND m.state IN ('creating','checkout','processing'))) ORDER BY m.created DESC LIMIT 30"):[];
         // Owner-only recent cash requests, independent of the agenda's date filter. No client identity in alert payload.
         const recentLocal=who.role==="owner"?this.rows("SELECT id,barber,day,start,service_name,price,status FROM appointments WHERE day>=? AND NOT EXISTS (SELECT 1 FROM mp_orders m WHERE m.appointment=appointments.id) AND (status='pending' OR (status='booked' AND request_key LIKE 'client:%' AND created>=?)) ORDER BY created DESC LIMIT 30",today(),Date.now()-86400000):[];
@@ -1241,6 +1285,21 @@ export class NuevaAgenda {
         if(!t||(who.role==="staff"&&t.barber!==who.id))return error("Turno no disponible.",403);
         if(!int(p.version,1,1e9)||t.version!==p.version)return error("El turno cambió. Actualizá.",409);
         const mp=this.mpInfo(t.id);
+        if(p.action==="archive"||p.action==="restore"){
+          if(who.role!=="owner")return error("Solo el dueño puede archivar o restaurar turnos.",403);
+          const result=this.ctx.storage.transactionSync(()=>{
+            const fresh=this.row("SELECT * FROM appointments WHERE id=?",p.id);
+            if(!fresh||fresh.version!==p.version)return "El turno cambió. Actualizá.";
+            if(p.action==="archive"){
+              const block=archiveBlock(fresh,this.mpInfo(fresh.id));
+              if(block)return block;
+            }
+            this.run("UPDATE appointments SET archived_at=?,version=version+1 WHERE id=? AND version=?",p.action==="archive"?Date.now():0,p.id,p.version);
+            return "";
+          });
+          if(result)return error(result,409);
+          this.broadcast();return json({ok:true,message:p.action==="archive"?"Turno archivado. Su registro se conserva.":"Turno restaurado a la agenda."});
+        }
         if(mp&&p.action==="state"){
           if(t.status==="pending"&&["creating","checkout","processing","review"].includes(mp.state))return error("Esta reserva espera Mercado Pago. Verificá el pago antes de cambiar el estado.",409);
           if(p.status==="cancelled"&&["paid","review","processing","checkout","creating"].includes(mp.state))return error("Este turno tiene un pago o intento online. Revisá o reembolsá en Mercado Pago antes de cancelarlo.",409);
