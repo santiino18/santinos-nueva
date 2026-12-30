@@ -7,24 +7,24 @@ const themeStyle=`<style id="santino-theme-style">
 #santino-theme-select{color:inherit;background:transparent;border:0;font:600 .94rem/1.35 var(--sans);min-height:36px;max-width:100%;cursor:pointer}
 #santino-theme-select:focus-visible{outline:2px solid var(--lime);outline-offset:2px;border-radius:6px}
 #santino-theme-select option{background:var(--card);color:var(--white)}
-html[data-santino-theme="light"]{color-scheme:light;--bg:#f7f8f3;--outer:#eaece5;--card:#fff;--field:#f4f6ef;--selected:#eaf5d1;--line:#c8d0bf;--lime:#466500;--white:#182013;--muted:#4e5947}
+html[data-santino-theme="light"]{color-scheme:light;--bg:#f4f5f5;--outer:#e9ebec;--card:#fcfcfd;--field:#eff1f1;--selected:#eaf5d1;--line:#cdd2d3;--lime:#466500;--white:#182013;--muted:#4d5658}
 html[data-santino-theme="light"] .shell{box-shadow:0 0 50px #18201315}
 html[data-santino-theme="light"] .hero{color:#f5f2eb}
 html[data-santino-theme="light"] :is(.hero h1 span,.hero .kicker){color:#c8ff3d}
 html[data-santino-theme="light"] .hero .sub{color:#e8e5df}
-html[data-santino-theme="light"] :is(.body,.theme-control,.notice,.photo-help){color:#4e5947}
+html[data-santino-theme="light"] :is(.body,.theme-control,.notice,.photo-help){color:#4d5658}
 html[data-santino-theme="light"] .theme-control{color:#182013}
-html[data-santino-theme="light"] :is(.metric.wide,.next-card){background:linear-gradient(135deg,#eaf5d1,#fff);border-color:#a6bc83;box-shadow:0 7px 26px #18201310}
+html[data-santino-theme="light"] :is(.metric.wide,.next-card){background:linear-gradient(135deg,#eaf5d1,#fcfcfd);border-color:#a6bc83;box-shadow:0 7px 26px #18201310}
 html[data-santino-theme="light"] :is(.tab[aria-pressed="true"],.btn.active){background:#eaf5d1;border-color:#668b16;color:#365600;box-shadow:inset 0 0 0 1px #668b161a}
 html[data-santino-theme="light"] .btn.primary{background:#c8ff3d;color:#141a09;border-color:#8eba23}
 html[data-santino-theme="light"] .btn.danger{color:#8b241a;border-color:#cf9a90;background:#fce7e3}
-html[data-santino-theme="light"] :is(.control input,.control select){color:#182013;background:#fff;border-color:#aeb8a4}
-html[data-santino-theme="light"] input::placeholder{color:#59634f}
+html[data-santino-theme="light"] :is(.control input,.control select){color:#182013;background:#eff1f1;border-color:#cdd2d3}
+html[data-santino-theme="light"] input::placeholder{color:#586164}
 html[data-santino-theme="light"] :is(.control input,.control select):focus{border-color:#668b16;box-shadow:0 0 0 3px #668b161c}
 html[data-santino-theme="light"] .control input[type=date]::-webkit-calendar-picker-indicator{filter:none}
 html[data-santino-theme="light"] :is(.avatar,.photo-preview){background:#eaf5d1;border-color:#9cb76f;color:#365600}
 html[data-santino-theme="light"] .photo-picker::file-selector-button{background:#eaf5d1;border-color:#9cb76f;color:#365600}
-html[data-santino-theme="light"] .empty{border-color:#b5c5a2}
+html[data-santino-theme="light"] .empty{border-color:#cdd2d3}
 html[data-santino-theme="light"] :is(.live,.state){color:#365600;border-color:#a6bc83;background:#eaf5d1}
 html[data-santino-theme="light"] :is(.live[data-state="offline"],.live[data-state="error"],.state[data-status="cancelled"],.state[data-status="absent"],.state[data-status="expired"]){color:#8b241a;border-color:#cf9a90;background:#fce7e3}
 html[data-santino-theme="light"] :is(.live[data-state="offline"],.live[data-state="error"])::before{background:#ad3e30}
@@ -34,7 +34,7 @@ html[data-santino-theme="light"] .state[data-status="done"]{color:#185e34;border
 html[data-santino-theme="light"] .msg{color:#764a00;border-color:#ccaa63;background:#fff1d5}
 html[data-santino-theme="light"] .msg.good{color:#365600;border-color:#a6bc83;background:#eaf5d1}
 html[data-santino-theme="light"] .msg.bad{color:#8b241a;border-color:#cf9a90;background:#fce7e3}
-html[data-santino-theme="light"] .progress-track{background:#d4dbcb}
+html[data-santino-theme="light"] .progress-track{background:#d7dcdd}
 html[data-santino-theme="light"] .progress-fill{background:linear-gradient(90deg,#668b16,#a8d33b)}
 html[data-santino-theme="light"] .slot.new-update{border-color:#668b16}
 html[data-santino-theme="light"] .mp-panel-alert{background:#fff1d5;border-color:#ccaa63;color:#764a00}
@@ -46,36 +46,40 @@ html[data-santino-theme="light"] .mp-panel-alert.local-alerts article{border-col
 html[data-santino-theme="light"] .mp-row-badge{background:#eaf5d1;color:#365600;border-color:#a6bc83}
 html[data-santino-theme="light"] .mp-row-badge[data-state="paid"]{background:#e7f5e9;color:#185e34;border-color:#a6cfaf}
 html[data-santino-theme="light"] :is(.mp-row-badge[data-state="review"],.mp-row-badge[data-state="refunded"],.mp-row-badge[data-state="charged_back"]){background:#fff1d5;color:#764a00;border-color:#ccaa63}
-html[data-santino-theme="light"] .sai{--ai-lime:#466500;--ai-line:#b5c5a2;background:radial-gradient(ellipse at 100% 0%,#eef9d6,transparent 48%),#fff;color:#182013;box-shadow:0 12px 24px #1820130e}
+html[data-santino-theme="light"] .sai{--ai-lime:#466500;--ai-line:#cdd2d3;background:radial-gradient(ellipse at 100% 0%,#e7eaeb,transparent 48%),#fcfcfd;color:#182013;box-shadow:0 12px 24px #1820130e}
 html[data-santino-theme="light"] :is(.sai-mark,.sai-arrow){background:#eaf5d1;color:#365600;border-color:#9cb76f;box-shadow:none}
-html[data-santino-theme="light"] .sai-mark::after{box-shadow:0 0 0 3px #fff,0 0 10px #668b1644}
-html[data-santino-theme="light"] :is(.sai-tag,.sai-context,.sai-meta,.sai-wait,.sai-disclaimer,.sai-status,.sai-quota,.sai-no-results,.sai-field,.sai-compose-meta,.sai-factnote){color:#4e5947}
-html[data-santino-theme="light"] .sai-panel{border-color:#d4dbcb}
-html[data-santino-theme="light"] :is(.sai-chip,.sai-reserve,.sai-mode,.sai-cat,.sai-tool,.sai-aux button,.sai-msg-actions button){background:#f4f6ef;color:#26331a;border-color:#b1c88e}
+html[data-santino-theme="light"] .sai-mark::after{box-shadow:0 0 0 3px #fcfcfd,0 0 10px #668b1644}
+html[data-santino-theme="light"] :is(.sai-tag,.sai-context,.sai-meta,.sai-wait,.sai-disclaimer,.sai-status,.sai-quota,.sai-no-results,.sai-field,.sai-compose-meta,.sai-factnote){color:#4d5658}
+html[data-santino-theme="light"] .sai-panel{border-color:#d7dcdd}
+html[data-santino-theme="light"] :is(.sai-chip,.sai-reserve,.sai-mode,.sai-cat,.sai-tool,.sai-aux button,.sai-msg-actions button){background:#eff1f1;color:#26331a;border-color:#cdd2d3}
 html[data-santino-theme="light"] :is(.sai-chip,.sai-reserve):active{background:#eaf5d1}
 html[data-santino-theme="light"] .sai-clear{background:transparent;color:#365600}
-html[data-santino-theme="light"] .sai-msg{background:#f4f6ef;border-color:#d4dbcb;color:#182013}
+html[data-santino-theme="light"] .sai-msg{background:#eff1f1;border-color:#d7dcdd;color:#182013}
 html[data-santino-theme="light"] .sai-msg.mine{background:#eaf5d1;border-color:#b1c88e}
-html[data-santino-theme="light"] :is(.sai-input,.sai-search,.sai-field input,.sai-field select){background:#fff;color:#182013;border-color:#b1c88e}
-html[data-santino-theme="light"] .sai-input::placeholder{color:#59634f}
+html[data-santino-theme="light"] :is(.sai-input,.sai-search,.sai-field input,.sai-field select){background:#eff1f1;color:#182013;border-color:#cdd2d3}
+html[data-santino-theme="light"] .sai-input::placeholder{color:#586164}
 html[data-santino-theme="light"] :is(.sai-send,.sai-cat[aria-pressed=true]){background:#c8ff3d;color:#141a09;border-color:#8eba23}
-html[data-santino-theme="light"] :is(.sai-library,.sai-params,.sai-facts){background:#f4f6ef;color:#182013;border-color:#b1c88e}
+html[data-santino-theme="light"] :is(.sai-library,.sai-params,.sai-facts){background:#eff1f1;color:#182013;border-color:#cdd2d3}
 html[data-santino-theme="light"] :is(.sai-library-toggle,.sai-library-toggle span,.sai-tool small,.sai-params p,.sai-msg-actions button[aria-pressed=true],.sai-facts summary,.sai-factrow b,.sai-model-badge,.sai-copy-status){color:#365600}
-html[data-santino-theme="light"] .sai-factrow{border-color:#d4dbcb}
+html[data-santino-theme="light"] .sai-factrow{border-color:#d7dcdd}
 html[data-santino-theme="light"] .sai-status::before{background:#668b16;box-shadow:none}
 html[data-santino-theme="light"] .sai-status[data-state="offline"]{color:#8b241a}
 html[data-santino-theme="light"] .sai-status[data-state="offline"]::before{background:#ad3e30}
 html[data-santino-theme="light"] .sai-stop{color:#764a00!important;border-color:#ccaa63!important}
-html[data-santino-theme="light"] #owner-review-box :is(input,select){background:#fff;color:#182013;border-color:#b1c88e}
+html[data-santino-theme="light"] #owner-review-box :is(input,select){background:#eff1f1;color:#182013;border-color:#cdd2d3}
 html[data-santino-theme="light"] #owner-review-box summary{color:#365600}
-html[data-santino-theme="light"] #owner-review-box article{border-color:#d4dbcb}
+html[data-santino-theme="light"] #owner-review-box article{border-color:#d7dcdd}
+@media(hover:hover){
+html[data-santino-theme="light"] :is(.btn:not(.primary,.danger,.active):hover:not(:disabled),.tab:not([aria-pressed="true"]):hover,.chip-btn:hover,.metric:not(.wide):hover,.slot:hover,.staff-card:hover){background:#e7eaeb;border-color:#aab3b5;filter:none}
+html[data-santino-theme="light"] :is(.btn.primary:hover:not(:disabled),.tab[aria-pressed="true"]:hover,.btn.active:hover:not(:disabled)){filter:none}
+}
 </style>`;
 const themeScript=`<script id="santino-theme-js">
 (()=> {
  const key="santino-client-theme-v1",valid=v=>["auto","light","dark"].includes(v);
  let choice="auto";try{const v=localStorage.getItem(key);if(valid(v))choice=v}catch{}
  const system=window.matchMedia("(prefers-color-scheme: light)");
- function apply(){const light=choice==="light"||(choice==="auto"&&system.matches);document.documentElement.setAttribute("data-santino-theme",light?"light":"dark");const meta=document.querySelector('meta[name="theme-color"]');if(meta)meta.setAttribute("content",light?"#f7f8f3":"#100c09");const select=document.getElementById("santino-theme-select");if(select)select.value=choice}
+ function apply(){const light=choice==="light"||(choice==="auto"&&system.matches);document.documentElement.setAttribute("data-santino-theme",light?"light":"dark");const meta=document.querySelector('meta[name="theme-color"]');if(meta)meta.setAttribute("content",light?"#f4f5f5":"#100c09");const select=document.getElementById("santino-theme-select");if(select)select.value=choice}
  apply();
  const changed=()=>{if(choice==="auto")apply()};
  if(system.addEventListener)system.addEventListener("change",changed);else system.addListener?.(changed);
