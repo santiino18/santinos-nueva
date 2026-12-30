@@ -10,7 +10,7 @@ register("./html-loader.mjs", import.meta.url);
 const { default: ownerWorker, NuevaAgenda } = await import(new URL("../worker-acceso.js", import.meta.url));
 const { serve } = await import(new URL("../routing.js", import.meta.url));
 const { serveAsset } = await import(new URL("../assets.js", import.meta.url));
-const { CONFIRMATION_SUBJECT, BREVO_IDEMPOTENCY_WINDOW_MS } = await import(new URL("../email.js", import.meta.url));
+const { CONFIRMATION_SUBJECT, confirmationSubject, buildConfirmationEmail, BREVO_IDEMPOTENCY_WINDOW_MS } = await import(new URL("../email.js", import.meta.url));
 
 // Synthetic test-only placeholders (never real credentials or personal data)
 const OWNER_PASS = "test-owner-" + "x".repeat(16);
@@ -470,7 +470,7 @@ await test("Approved LIVE payment confirms booking, sends 1 Brevo email (no pric
 
   assert.equal(brevoDelivered.length, 1);
   const post = brevoPostCalls[0];
-  assert.equal(post.subject, CONFIRMATION_SUBJECT);
+  assert.equal(post.subject, confirmationSubject(started.code));
   assert.ok(/^[0-9a-f-]{36}$/i.test(post.headers?.idempotencyKey || ""), "Brevo call must include UUID idempotencyKey");
   assert.ok(post.tags.includes("santino-appt-" + started.reference), "Brevo call must include appointment tag");
   assertEmailHasNoPrices(post);
@@ -1442,7 +1442,7 @@ await test("Cash: new client requests confirm immediately, persist unpaid, enque
  const saved=h.storage.db.prepare("SELECT status,paid,expires FROM appointments WHERE id=?").get(a.reference);
  assert.equal(saved.status,"booked");assert.equal(saved.paid,0);assert.equal(saved.expires,0);
  assert.equal(mpCalls.length,0);assert.equal(googlePosts.length,1);assert.equal(googleDelivered.size,1);
- assert.equal(googlePosts[0].subject,CONFIRMATION_SUBJECT);assert.equal(googlePosts[0].to,body.email);
+ assert.equal(googlePosts[0].subject,confirmationSubject(a.code));assert.equal(googlePosts[0].to,body.email);
  assert(googlePosts[0].html.includes("Pago en el local"));assert(googlePosts[0].text.includes("Importe pendiente: $ 20.000"));assert(googlePosts[0].text.includes("no acredita ningún pago"));
  assert.equal(mailRow(h,a.reference).state,"sent");
  const owner=await(await h.call("owner","/api/dashboard?from="+day+"&to="+day,{cookie})).json();
@@ -1670,4 +1670,32 @@ await test("Owner mail diagnostics: full saved address and acceptance timestamp 
  }
  const page=await (await ownerWorker.fetch(new Request(OWNER_ORIGIN),h.env)).text();
  assert(page.includes("E(mailInfo.contact_email)"));assert(page.includes("mailInfo.accepted_at"));assert(page.includes("overflow-wrap:anywhere"));
+});
+
+await test("Email rollout: old attempted Gmail rows retain exact legacy template + ID, new unattempted use unique lightweight subject",async()=>{
+ const h=createHarness(googleEnv({GOOGLE_MAIL_SHARED_SECRET:""})),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie);
+ const legacy=await googleBook(h,cookie,barber,600,"legacy@example.com"),fresh=await googleBook(h,cookie,barber,660,"fresh@example.com");
+ const oldKey=crypto.randomUUID(),now=Date.now(),db=h.storage.db;
+ const appt=db.prepare("SELECT * FROM appointments WHERE id=?").get(legacy.reference);
+ const prior=buildConfirmationEmail({id:appt.id,code:legacy.code,customer:appt.customer,serviceName:appt.service_name,barberName:"Barbero Uno",day:appt.day,start:appt.start,duration:appt.duration,viewToken:legacy.lookup,clientOrigin:"https://santinos-nueva-clientes.s15472173.workers.dev",localPaymentDue:appt.price,templateVersion:1});
+ assert.equal(prior.subject,CONFIRMATION_SUBJECT);assert(prior.htmlContent.includes("<img "));
+ db.prepare("UPDATE booking_emails SET state='ambiguous',provider='google_apps_script',template_version=1,attempts=1,idempotency_key=?,idem_started_at=?,ambiguous_since=?,next_retry=? WHERE appointment=?").run(oldKey,now-1000,now-1000,now-1,legacy.reference);
+ googleDelivered.set(oldKey,{id:oldKey,subject:prior.subject,html:prior.htmlContent,text:prior.textContent});
+ Object.assign(h.env,googleEnv());dueMail(h,fresh.reference);await h.doObj.alarm();await h.ctx.flush();
+ const oldPost=googlePosts.find(p=>p.id===oldKey),newPost=googlePosts.find(p=>p.to==="fresh@example.com");
+ assert(oldPost&&newPost);assert.equal(oldPost.subject,prior.subject);assert.equal(oldPost.html,prior.htmlContent);assert.equal(oldPost.text,prior.textContent);
+ assert.equal(googleDelivered.size,2);assert.equal(mailRow(h,legacy.reference).template_version,1);assert.equal(mailRow(h,fresh.reference).template_version,2);
+ assert.equal(newPost.subject,confirmationSubject(fresh.code));assert(!newPost.html.includes("<img "));
+ assert.equal(mailRow(h,legacy.reference).state,"sent");assert.equal(mailRow(h,fresh.reference).state,"sent");
+});
+
+await test("Email rollout: ambiguous Brevo legacy subject reconciles without another POST",async()=>{
+ const h=createHarness({BREVO_API_KEY:"",BREVO_SENDER_EMAIL:""}),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie);
+ const v=await googleBook(h,cookie,barber,600,"legacy-brevo@example.com");
+ const now=Date.now(),oldKey=crypto.randomUUID(),db=h.storage.db;
+ db.prepare("UPDATE booking_emails SET state='ambiguous',provider='brevo',template_version=1,attempts=1,idempotency_key=?,idem_started_at=?,ambiguous_since=?,next_retry=? WHERE appointment=?").run(oldKey,now-1000,now-1000,now-1,v.reference);
+ brevoDelivered.push({messageId:"<legacy@brevo.example>",uuid:crypto.randomUUID(),email:"legacy-brevo@example.com",subject:CONFIRMATION_SUBJECT,tags:["santino-appt-"+v.reference],date:new Date().toISOString(),body:"legacy"});
+ Object.assign(h.env,{BREVO_API_KEY:BREVO_KEY,BREVO_SENDER_EMAIL:BREVO_SENDER});await h.doObj.alarm();await h.ctx.flush();
+ assert.equal(mailRow(h,v.reference).state,"sent");assert.equal(mailRow(h,v.reference).template_version,1);
+ assert.equal(brevoPostCalls.length,0);assert.equal(brevoDelivered.length,1);
 });

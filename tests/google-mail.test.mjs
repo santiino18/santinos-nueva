@@ -4,7 +4,7 @@ import {createHmac,randomUUID} from "node:crypto";
 import {googleMailURL,googleMailConfig,selectedEmailProvider,signGooglePayload,sendGoogleAppsScriptEmail} from "../google-mail.js";
 const url="https://script.google.com/macros/s/FIXTUREDEPLOYMENTID0000/exec",secret="local-fixture-signature-key-"+"x".repeat(32);
 const cfg=googleMailConfig({GOOGLE_MAIL_WEBAPP_URL:url,GOOGLE_MAIL_SHARED_SECRET:secret});
-const args={id:randomUUID(),toEmail:"test@example.com",subject:"Fixture",htmlContent:"<p>Fixture</p>",textContent:"Fixture"};
+const args={id:randomUUID(),toEmail:"test@example.com",subject:"Santino’s | Tu turno está confirmado · SNT-1234ABCD",htmlContent:"<p>Fixture</p>",textContent:"Fixture"};
 test("exact HMAC serialization and configuration allowlist",async()=>{
  assert.equal(selectedEmailProvider({}),"brevo");assert.equal(selectedEmailProvider({EMAIL_PROVIDER:"unknown"}),"invalid");
  assert.equal(googleMailURL(url),url);assert(cfg);
@@ -40,5 +40,17 @@ test("strict verified result and known Google codes",async()=>{
      const out=await sendGoogleAppsScriptEmail(cfg,args);
      for(const [k,v] of Object.entries(expected))assert.equal(out[k],v,k);
    }
+ }finally{globalThis.fetch=original}
+});
+test("adapter accepts legacy exact and per-booking subjects, rejects arbitrary text and header injection",async()=>{
+ const original=globalThis.fetch;let calls=0;
+ try{
+   globalThis.fetch=async()=>{calls++;return Response.json({ok:true,id:args.id})};
+   assert((await sendGoogleAppsScriptEmail(cfg,args)).ok);
+   assert((await sendGoogleAppsScriptEmail(cfg,{...args,subject:"Santino’s | Tu turno está confirmado"})).ok);
+   for(const subject of ["Fixture",args.subject+"\n",args.subject+"A","Santino’s | Tu turno está confirmado · SNT-1234567G"]){
+     const r=await sendGoogleAppsScriptEmail(cfg,{...args,subject});assert(!r.ok&&r.permanent&&!r.ambiguous);
+   }
+   assert.equal(calls,2);
  }finally{globalThis.fetch=original}
 });
