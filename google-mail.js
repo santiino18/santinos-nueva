@@ -2,6 +2,7 @@
 // Google ContentService returns a one-time script.googleusercontent.com redirect;
 // never forward the signed request body or credentials to that redirected URL.
 import {emailOK} from "./mp-prueba.js";
+import {validConfirmationSubject} from "./email.js";
 const enc=new TextEncoder();
 const uuid=v=>typeof v==="string"&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(v);
 const hex=bytes=>Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,"0")).join("");
@@ -47,7 +48,7 @@ const definitePermanent=new Set(["invalid_payload","invalid_recipient","invalid_
 const definiteRetryable=new Set(["invalid_signature","bad_signature","invalid_timestamp","clock_skew","expired_timestamp","rate_limited"]);
 const quotaCodes=new Set(["quota_exceeded","quota","daily_quota"]);
 export async function sendGoogleAppsScriptEmail(cfg,{id,toEmail,subject,htmlContent,textContent}){
- if(!cfg||!googleMailURL(cfg.url)||!googleMailSecretOK(cfg.secret)||!uuid(id)||!emailOK(toEmail)||typeof subject!=="string"||subject.length>300||typeof htmlContent!=="string"||htmlContent.length>90000||typeof textContent!=="string"||textContent.length>30000)
+ if(!cfg||!googleMailURL(cfg.url)||!googleMailSecretOK(cfg.secret)||!uuid(id)||!emailOK(toEmail)||!validConfirmationSubject(subject)||typeof htmlContent!=="string"||htmlContent.length>90000||typeof textContent!=="string"||textContent.length>30000)
    return result("google_invalid_payload",{permanent:true,ambiguous:false});
  // JSON string is both signed and transmitted as-is. Do not reserialize on server.
  const payload=JSON.stringify({id,ts:Date.now(),to:toEmail,subject,html:htmlContent,text:textContent,name:cfg.senderName});
