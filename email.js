@@ -121,7 +121,7 @@ export function calendarData({ id, code, serviceName, barberName, day, start, du
   return { googleUrl, appleUrl, ics: icsLines.map(fold).join("\r\n") + "\r\n", startUTC, endUTC };
 }
 
-export function buildConfirmationEmail({ id, code, customer, serviceName, barberName, day, start, duration, viewToken, clientOrigin, demo = false }) {
+export function buildConfirmationEmail({ id, code, customer, serviceName, barberName, day, start, duration, viewToken, clientOrigin, localPaymentDue = null, demo = false }) {
   const origin = safeHttpsOrigin(clientOrigin) || DEFAULT_CLIENT_ORIGIN;
   const longDate = formatLongDate(day);
   const hourStr = `${clock(start)} hs`;
@@ -141,6 +141,10 @@ export function buildConfirmationEmail({ id, code, customer, serviceName, barber
   const safeDuration = escHTML(durStr);
   const safeCode = escHTML(code);
   const safeAddr = escHTML(ADDRESS);
+  // Only the backend supplies this field for local reservations, from saved price
+  // minus saved payments. Mercado Pago confirmations retain their existing format.
+  const payAtShop = Number.isInteger(localPaymentDue) && localPaymentDue >= 0;
+  const cashAmount = payAtShop ? "$ " + localPaymentDue.toLocaleString("es-AR") : "";
 
   const sans = "Arial,Helvetica,sans-serif";
   const serif = "Georgia,'Times New Roman',serif";
@@ -188,7 +192,7 @@ ${demo ? '<div style="padding:10px;margin-bottom:14px;background:#eaddb9;color:#
 <tr><td style="padding:12px 16px 14px;">
 <div style="font-family:${mono};font-size:12px;color:#c6c4b7;letter-spacing:1px;font-weight:bold;">CÓDIGO DE RESERVA</div>
 <div style="font-family:${mono};font-weight:bold;font-size:23px;color:#c8ff3d;line-height:1.25;margin:7px 0 2px;word-break:break-word;">${safeCode}</div>
-<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="width:100%;">${detail("Cliente",safeCustomer)}${detail("Servicio",safeService)}${detail("Barbero",safeBarber)}${detail("Duración",safeDuration)}${detail("Dirección",`<a href="${escHTML(MAPS_URL)}" style="color:#fffdf3;text-decoration:underline;">${safeAddr}</a>`)}</table>
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="width:100%;">${detail("Cliente",safeCustomer)}${detail("Servicio",safeService)}${detail("Barbero",safeBarber)}${detail("Duración",safeDuration)}${payAtShop ? detail("Forma de pago","Pago en el local")+detail("Importe pendiente",escHTML(cashAmount)) : ""}${detail("Dirección",`<a href="${escHTML(MAPS_URL)}" style="color:#fffdf3;text-decoration:underline;">${safeAddr}</a>`)}</table>
 </td></tr></table></td></tr>
 <tr><td style="padding:0 18px 8px;">
 ${button(viewUrl,ctaLabel,true)}
@@ -203,7 +207,7 @@ ${button(MAPS_URL,"Cómo llegar · Google Maps")}
 <p style="font-family:${serif};font-size:20px;color:#fffdf3;margin:0 0 10px;">¿Necesitás ayuda?</p>
 <p style="font-family:${sans};font-size:16px;line-height:1.5;color:#e3e0d3;margin:0 0 15px;">Para consultas o reprogramaciones, escribinos por WhatsApp.</p>
 ${button("https://wa.me/5493416806705","Contactar a Santino’s")}
-<p style="font-family:${sans};font-size:13px;line-height:1.6;color:#c6c4b7;margin:10px 0 0;">${demo ? "Mensaje de ejemplo, no acredita ninguna reserva." : "Confirmación de reserva de turno."}<br>Santino’s Barbería · ${safeAddr} · Santa Fe, Argentina</p>
+<p style="font-family:${sans};font-size:13px;line-height:1.6;color:#c6c4b7;margin:10px 0 0;">${demo ? "Mensaje de ejemplo, no acredita ninguna reserva." : payAtShop ? "Confirmación de reserva de turno, no acredita ningún pago." : "Confirmación de reserva de turno."}<br>Santino’s Barbería · ${safeAddr} · Santa Fe, Argentina</p>
 </td></tr>
 </table></td></tr></table></body></html>`;
 
@@ -220,6 +224,7 @@ ${button("https://wa.me/5493416806705","Contactar a Santino’s")}
     `• Fecha: ${longDate}`,
     `• Hora: ${hourStr}`,
     `• Duración: ${durStr}`,
+    ...(payAtShop ? ["• Forma de pago: Pago en el local", `• Importe pendiente: ${cashAmount}`] : []),
     `• Dirección: ${ADDRESS}`,
     "",
     `${ctaLabel}: ${viewUrl}`,
@@ -227,7 +232,7 @@ ${button("https://wa.me/5493416806705","Contactar a Santino’s")}
     `Agregar a Google Calendar: ${cal.googleUrl}`,
     ...(appleUrl ? [`Agregar a Apple Calendar: ${appleUrl}`] : []),
     "",
-    demo ? "Mensaje de demostración. No hay reserva ni cobro real." : "Este correo es un comprobante de reserva de turno.",
+    demo ? "Mensaje de demostración. No hay reserva ni cobro real." : payAtShop ? "Este correo confirma la reserva, no acredita ningún pago." : "Este correo es un comprobante de reserva de turno.",
     "Consultas o reprogramaciones: WhatsApp +54 9 341 680-6705.",
     `Santino’s Barbería · ${ADDRESS} · Santa Fe, Argentina`
   ];

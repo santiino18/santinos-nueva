@@ -251,7 +251,10 @@ export class NuevaAgenda {
   }
   bookingReply(t,b,status=201){
     const mail=this.mailInfo(t.id),mp=this.mpInfo(t.id);
-    return json({ok:true,reference:t.id,code:shortCode(t.id),lookup:mail?.view_token||mp?.lookup||null,status:t.status,expires:t.expires,service:t.service_name,price:t.price,min:t.duration,barber:b.name,day:t.day,start:t.start,customer:t.customer,address:"Av. Pellegrini 1648, Rosario",has_email:!!mail?.recipient,email_sent:mail?.state==="sent"},status);
+    // Add the same local status fields as /api/booking so the client can render
+    // the confirmed card without waiting for another HTTP lookup. Keep all legacy fields.
+    const local=mp?{}:{payment:t.status==="booked"||t.status==="done"?"local_confirmed":t.status==="pending"?"local_pending":t.status,booking:t.status,mode:"local",amount:t.price,service_id:t.service,barber_id:t.request_choice||t.barber};
+    return json({ok:true,reference:t.id,code:shortCode(t.id),lookup:mail?.view_token||mp?.lookup||null,status:t.status,expires:t.expires,service:t.service_name,price:t.price,min:t.duration,barber:b.name,day:t.day,start:t.start,customer:t.customer,address:"Av. Pellegrini 1648, Rosario",has_email:!!mail?.recipient,email_sent:mail?.state==="sent",email_state:mail?.state||"none",...local},status);
   }
   create(p,who,payment=null,reqOrigin=""){
     const automatic=p.barber==="any"&&!who,choice=p.barber,s=catalog(p.service),client=txt(p.customer,70),tel=phone(p.phone);
@@ -274,7 +277,10 @@ export class NuevaAgenda {
     const closure=closureReason(p.day);
     if(closure)return json({error:"El local estará cerrado: "+closure+". Elegí otro día.",closure},409);
     if(payment&&p.day===today()&&p.start<minuteNow()+30)return error("Para pagar online elegí un turno con al menos 30 minutos de anticipación. También podés consultar por WhatsApp.",409);
-    const id=crypto.randomUUID(),status=who?"booked":"pending",now=Date.now(),expires=who?0:now+(payment?25:20)*60000;
+    // Online Mercado Pago still requires verified accreditation. Cash/pay-at-shop
+    // reservations are confirmed at creation (not marked paid); owner and barber
+    // manual bookings preserve their existing confirmed behavior.
+    const id=crypto.randomUUID(),status=who||!payment?"booked":"pending",now=Date.now(),expires=status==="booked"?0:now+25*60000;
     const lookupToken=payment?.lookup||token();
     const clientOrigin=this.resolveClientOrigin(reqOrigin,payment?.origin,who);
     const emailState=storedEmail?(status==="booked"?"queued":"idle"):"none";
@@ -576,7 +582,7 @@ export class NuevaAgenda {
     }
     const barberName=this.staffInfo(appt.barber)?.name||"Barbero asignado";
     const clientOrigin=safeHttpsOrigin(this.env.PUBLIC_CLIENT_ORIGIN)||DEFAULT_CLIENT_ORIGIN;
-    const tpl=buildConfirmationEmail({id:appt.id,code,customer:appt.customer,serviceName:appt.service_name,barberName,day:appt.day,start:appt.start,duration:appt.duration,viewToken:mail.view_token,clientOrigin});
+    const tpl=buildConfirmationEmail({id:appt.id,code,customer:appt.customer,serviceName:appt.service_name,barberName,day:appt.day,start:appt.start,duration:appt.duration,viewToken:mail.view_token,clientOrigin,localPaymentDue:this.mpInfo(appt.id)?null:Math.max(0,appt.price-appt.paid)});
     const res=google?await sendGoogleAppsScriptEmail(cfg,{id:idempotencyKey,toEmail:mail.recipient,...tpl}):await sendBrevoEmail(cfg,{toEmail:mail.recipient,toName:appt.customer,...tpl,idempotencyKey,appointmentId:appt.id});
     const doneAt=Date.now();
     if(res.ok){
@@ -1145,7 +1151,9 @@ export class NuevaAgenda {
         // The client only receives explicitly authorized records. Never expose the internal retry key.
         const clean=({request_key,request_choice,...t})=>({...t,...this.mpFields(t,who)});
         const mpAlerts=who.role==="owner"?this.rows("SELECT m.appointment AS id,m.state,m.mode,m.amount,m.captured,m.order_id,m.provider_detail,t.day,t.start,t.service_name FROM mp_orders m JOIN appointments t ON t.id=m.appointment WHERE m.mode<>'test' AND (m.review=1 OR (t.status='expired' AND m.state IN ('creating','checkout','processing'))) ORDER BY m.created DESC LIMIT 30"):[];
-        return json({session:who,barbers:bars,services,turns:turns.map(clean),attendance,shiftsToday,currentTurns:currentTurns.map(clean),mpAlerts,from,to,today:today(),updated:Date.now(),minute:minuteNow()});
+        // Owner-only recent cash requests, independent of the agenda's date filter. No client identity in alert payload.
+        const recentLocal=who.role==="owner"?this.rows("SELECT id,barber,day,start,service_name,price,status FROM appointments WHERE day>=? AND NOT EXISTS (SELECT 1 FROM mp_orders m WHERE m.appointment=appointments.id) AND (status='pending' OR (status='booked' AND request_key LIKE 'client:%' AND created>=?)) ORDER BY created DESC LIMIT 30",today(),Date.now()-86400000):[];
+        return json({session:who,barbers:bars,services,turns:turns.map(clean),attendance,shiftsToday,currentTurns:currentTurns.map(clean),mpAlerts,recentLocal,from,to,today:today(),updated:Date.now(),minute:minuteNow()});
       }
       if(path==="/api/book"&&req.method==="POST")return this.create(p,who,null,u.origin);
       if(path==="/api/staff"&&req.method==="POST"){
