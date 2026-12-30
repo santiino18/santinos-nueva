@@ -651,6 +651,8 @@ await test("Finding 2B: Idempotent seal on empty search, alarm() cancels expired
     body: { barber: barberId, service: "corte", day, start: 720, customer: "New Client", phone: "3415550106", email: "new@example.com", request_id: crypto.randomUUID() }
   });
   assert.equal(s3.status, 201);
+  const local=await s3.json();assert.equal(local.status,"booked");
+  assert.equal(brevoDelivered.length,1,"the legitimate new cash booking gets its own confirmation");
   mpOrders.get(oid2).status = "processed";
   mpOrders.get(oid2).status_detail = "accredited";
   mpOrders.get(oid2).total_paid_amount = "20000.00";
@@ -662,7 +664,8 @@ await test("Finding 2B: Idempotent seal on empty search, alarm() cancels expired
   assert.equal(mp2.review, 1);
   assert.equal(mp2.provider_detail, "pago_tardio_horario_ocupado");
   assert.equal(h.storage.db.prepare("SELECT status FROM appointments WHERE id=?").get(s2.reference).status, "expired");
-  assert.equal(brevoDelivered.length, 0);
+  assert.equal(brevoDelivered.length,1,"no additional email for expired late-paid order");
+  assert.equal(brevoDelivered[0].email,"new@example.com");
   const dash = await (await h.call("owner", `/api/dashboard?from=${day}&to=${day}`, { cookie })).json();
   assert.ok(dash.mpAlerts.some((a) => a.id === s2.reference && a.state === "review"));
 });
@@ -918,7 +921,7 @@ await test("Regression: closed tab reconciles via alarm(); Brevo 503 is ambiguou
   assert.equal(brevoDelivered.length, 1);
 });
 
-await test("Regression: local booking expires normally, sends email only on confirm, serves /api/booking", async () => {
+await test("Regression: legacy local pending expires normally, sends email only on manual confirm, serves /api/booking", async () => {
   const h = createHarness();
   const cookie = await h.ownerCookie();
   const barberId = await h.seedBarber(cookie);
@@ -926,15 +929,18 @@ await test("Regression: local booking expires normally, sends email only on conf
 
   const expReq = await (await h.call("client", "/api/request", {
     method: "POST",
-    body: { barber: barberId, service: "corte", day, start: 600, customer: "Local Exp", phone: "3415550117", email: "le@example.com", request_id: crypto.randomUUID() }
+    body: { barber: barberId, service: "corte", day, start: 600, customer: "Local Exp", phone: "3415550117", request_id: crypto.randomUUID() }
   })).json();
-  h.storage.db.prepare("UPDATE appointments SET expires=? WHERE id=?").run(Date.now() - 1000, expReq.reference);
+  h.storage.db.prepare("UPDATE appointments SET status='pending',expires=? WHERE id=?").run(Date.now() - 1000, expReq.reference);
   assert.equal(h.doObj.expire(), 1, "Local pending request without MP order must expire normally");
 
   const req = await (await h.call("client", "/api/request", {
     method: "POST",
-    body: { barber: barberId, service: "taper", day, start: 660, customer: "Local Ok", phone: "3415550118", email: "lo@example.com", request_id: crypto.randomUUID() }
+    body: { barber: barberId, service: "taper", day, start: 660, customer: "Local Ok", phone: "3415550118", request_id: crypto.randomUUID() }
   })).json();
+  h.storage.db.prepare("UPDATE appointments SET status='pending',expires=? WHERE id=?").run(Date.now()+600000,req.reference);
+  h.storage.db.prepare("UPDATE booking_emails SET recipient=?,state='idle',next_retry=0,queued_at=0 WHERE appointment=?").run("lo@example.com",req.reference);
+  await h.doObj.alarm();await h.ctx.flush();
   assert.equal(brevoDelivered.length, 0);
 
   const confirmRes = await h.call("owner", "/api/appointment", {
@@ -944,7 +950,8 @@ await test("Regression: local booking expires normally, sends email only on conf
   });
   assert.equal(confirmRes.status, 200);
   assert.equal(brevoDelivered.length, 1);
-  assertEmailHasNoPrices(brevoPostCalls[0]);
+  assert(brevoPostCalls[0].htmlContent.includes("Pago en el local"));assert(brevoPostCalls[0].textContent.includes("Pago en el local"));
+  assert(brevoPostCalls[0].textContent.includes("Importe pendiente: $ 20.000"));
 
   const view = await (await h.call("client", "/api/booking", { method: "POST", body: { lookup: req.lookup } })).json();
   assert.equal(view.payment, "local_confirmed");
@@ -1235,7 +1242,7 @@ await test("Concurrency: 100 simultaneous local requests to two available barber
  const day=h.nextOpenDay(3),started=Date.now();
  const all=await Promise.all(Array.from({length:100},(_,i)=>h.call("client","/api/request",{method:"POST",ip:"198.51.100."+(i+1),body:{barber:"any",service:"corte",day,start:600,customer:"Fixture",phone:"3410000000",request_id:crypto.randomUUID()}})));
  assert.equal(all.filter(r=>r.status===201).length,2);assert.equal(all.filter(r=>r.status===409).length,98);
- assert.equal(h.storage.db.prepare("SELECT COUNT(DISTINCT barber) n FROM appointments WHERE day=? AND start=600 AND status='pending'").get(day).n,2);
+ assert.equal(h.storage.db.prepare("SELECT COUNT(DISTINCT barber) n FROM appointments WHERE day=? AND start=600 AND status='booked'").get(day).n,2);
  assert.equal(mpCalls.length,0);console.log("  100 competing local bookings:",Date.now()-started,"ms (SQLite/mock)");
 });
 await test("Concurrency: 18 independent confirmations return before Brevo, bounded immediate mail queue sends once",async()=>{
@@ -1302,7 +1309,7 @@ await test("Closures: existing pending appointment stays in place, idempotent re
  const pending=await h.call("client","/api/request",{method:"POST",body:request});assert.equal(pending.status,201);
  const {reference,lookup}=await pending.json();
  // Local synthetic fixture representing a reservation stored before the closure rule.
- h.storage.db.prepare("UPDATE appointments SET day=? WHERE id=?").run(closed,reference);
+ h.storage.db.prepare("UPDATE appointments SET day=?,status='pending',expires=? WHERE id=?").run(closed,Date.now()+600000,reference);
  let t=h.storage.db.prepare("SELECT * FROM appointments WHERE id=?").get(reference);assert.equal(t.status,"pending");
  const repeat=await h.call("client","/api/request",{method:"POST",body:{...request,day:closed}});
  assert.equal(repeat.status,200);assert.equal((await repeat.json()).reference,reference);
@@ -1405,7 +1412,6 @@ await test("Google adapter: uncertain final and wrong success message ID never c
  assert.equal(googleDelivered.size,0);assert.equal(brevoPostCalls.length,0);
 });
 
-console.log(`\nALL ${results.length} BACKEND TESTS PASSED!`);
 await test("Google adapter: 18 distinct recipients concurrently book and get one correct message each; canonical links and calendars work",async()=>{
  const h=createHarness(googleEnv()),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie);
  const domains=["example.com","example.net","example.org"];
@@ -1424,4 +1430,53 @@ await test("Google adapter: 18 distinct recipients concurrently book and get one
    const cal=await h.call("client","/api/calendar.ics?turno="+v.lookup);assert.equal(cal.status,200);
  }
  console.log("  18 independent Google mock emails:",Date.now()-start,"ms (local mocked provider; not internet delivery)");
+});
+
+await test("Cash: new client requests confirm immediately, persist unpaid, enqueue exactly one Gmail confirmation",async()=>{
+ const h=createHarness(googleEnv()),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie),day=h.nextOpenDay(3);
+ const body={barber,service:"corte",day,start:600,customer:"Cash Fixture",phone:"3410000000",email:"cash-fixture@example.com",request_id:crypto.randomUUID()};
+ const [first,second]=await Promise.all([h.call("client","/api/request",{method:"POST",body}),h.call("client","/api/request",{method:"POST",body})]);
+ assert.deepEqual([first.status,second.status].sort(),[200,201]);const a=await first.json(),b=await second.json();
+ assert.equal(a.reference,b.reference);assert.equal(a.status,"booked");assert.equal(a.expires,0);assert.equal(b.status,"booked");assert.equal(a.lookup,b.lookup);
+ assert.equal(a.payment,"local_confirmed");assert.equal(a.booking,"booked");assert.equal(a.mode,"local");assert.equal(a.amount,a.price);assert.equal(a.service_id,body.service);assert.equal(a.barber_id,barber);assert.equal(a.has_email,true);
+ const saved=h.storage.db.prepare("SELECT status,paid,expires FROM appointments WHERE id=?").get(a.reference);
+ assert.equal(saved.status,"booked");assert.equal(saved.paid,0);assert.equal(saved.expires,0);
+ assert.equal(mpCalls.length,0);assert.equal(googlePosts.length,1);assert.equal(googleDelivered.size,1);
+ assert.equal(googlePosts[0].subject,CONFIRMATION_SUBJECT);assert.equal(googlePosts[0].to,body.email);
+ assert(googlePosts[0].html.includes("Pago en el local"));assert(googlePosts[0].text.includes("Importe pendiente: $ 20.000"));assert(googlePosts[0].text.includes("no acredita ningún pago"));
+ assert.equal(mailRow(h,a.reference).state,"sent");
+ const owner=await(await h.call("owner","/api/dashboard?from="+day+"&to="+day,{cookie})).json();
+ assert(owner.turns.some(t=>t.id===a.reference&&t.status==="booked"&&t.paid===0));
+ const view=await(await h.call("client","/api/booking",{method:"POST",body:{lookup:a.lookup}})).json();
+ assert.equal(view.payment,"local_confirmed");assert.equal(view.booking,"booked");assert.equal(view.email_sent,true);assert.equal(view.email_state,"sent");
+ assert.equal(h.doObj.expire(),0);
+ const conflict=await h.call("client","/api/request",{method:"POST",body:{...body,request_id:crypto.randomUUID()}});
+ assert.equal(conflict.status,409);assert.equal(h.storage.db.prepare("SELECT COUNT(*) AS n FROM appointments").get().n,1);
+});
+await test("Cash: provider unavailable preserves booked unpaid reservation and queued email, no false success",async()=>{
+ const h=createHarness(googleEnv({GOOGLE_MAIL_SHARED_SECRET:""})),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie);
+ const body={barber,service:"corte",day:h.nextOpenDay(3),start:600,customer:"Fixture",phone:"3410000000",email:"cash-fixture@example.com",request_id:crypto.randomUUID()};
+ const response=await h.call("client","/api/request",{method:"POST",body});
+ assert.equal(response.status,201);const v=await response.json();assert.equal(v.status,"booked");assert.equal(v.expires,0);assert.equal(v.email_sent,false);
+ assert.equal(mailRow(h,v.reference).state,"queued");assert.equal(googlePosts.length,0);assert.equal(brevoPostCalls.length,0);
+ const owner=h.storage.db.prepare("SELECT status,paid FROM appointments WHERE id=?").get(v.reference);
+ assert.equal(owner.status,"booked");assert.equal(owner.paid,0);
+});
+
+console.log(`\nALL ${results.length} BACKEND TESTS PASSED!`);
+
+await test("Owner: recent local reservations remain visible outside current date filter",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie),day=h.nextOpenDay(9);
+ const today=(await (await h.call("client","/api/public")).json()).today;
+ const r=await h.call("client","/api/request",{method:"POST",body:{barber,service:"corte",day,start:600,customer:"Fixture",phone:"3410000000",email:"test@example.com",request_id:crypto.randomUUID()}});
+ assert.equal(r.status,201);const v=await r.json();
+ const filtered=await (await h.call("owner","/api/dashboard?from="+today+"&to="+today,{cookie})).json();
+ assert.equal(filtered.turns.some(x=>x.id===v.reference),false);
+ const recent=filtered.recentLocal.find(x=>x.id===v.reference);
+ assert(recent);assert.equal(recent.day,day);assert.equal(recent.barber,barber);
+ for(const key of ["customer","phone","email","recipient","request_key","request_choice","view_token"])assert(!(key in recent));
+ const upcoming=await (await h.call("owner","/api/dashboard?from="+today+"&to="+day,{cookie})).json();
+ assert(upcoming.turns.some(x=>x.id===v.reference));
+ assert.equal((await h.call("client","/api/dashboard")).status,404);
+ assert.equal((await h.call("owner","/api/dashboard")).status,401);
 });
