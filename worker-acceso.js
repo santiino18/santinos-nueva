@@ -8,7 +8,7 @@ import ownerReviewsHTML from "./owner-reviews.html";
 import {eligibleReviewAppointment,reviewRequest} from "./reviews.js";
 export {SantinoReviews} from "./reviews.js";
 import {mpConfig,mpModeId,emailOK,orderIdOK,checkoutURL,orderBody,mpFetch,validWebhook,verifiedOrder,providerPaid,amountCents,shortCode,inspectOrderPayments,searchOrderByReference} from "./mp-prueba.js";
-import {DEFAULT_CLIENT_ORIGIN,brevoConfig,safeHttpsOrigin,calendarData,buildConfirmationEmail,sendBrevoEmail,CONFIRMATION_SUBJECT,BREVO_IDEMPOTENCY_WINDOW_MS,reconcileBrevoEmail} from "./email.js";
+import {DEFAULT_CLIENT_ORIGIN,brevoConfig,safeHttpsOrigin,calendarData,buildConfirmationEmail,sendBrevoEmail,confirmationSubject,BREVO_IDEMPOTENCY_WINDOW_MS,reconcileBrevoEmail} from "./email.js";
 import {insight,canTopic,serviceProfile} from "./insights.js";
 import {serve,allowedRoute,scopeHeader} from "./routing.js";
 // Per-instance admission limits; durable tables remain the source of truth across restarts.
@@ -174,6 +174,9 @@ export class NuevaAgenda {
       this.sql.exec("ALTER TABLE booking_emails ADD COLUMN queued_at INTEGER NOT NULL DEFAULT 0");
       this.sql.exec("UPDATE booking_emails SET queued_at=COALESCE((SELECT created FROM appointments WHERE id=booking_emails.appointment),updated_at) WHERE state NOT IN ('none','idle')");
     }
+    // Default legacy is safe even if migration is interrupted; a new version
+    // is selected and persisted atomically only for an unattempted message.
+    if(!mailColumns.some(c=>c.name==="template_version"))this.sql.exec("ALTER TABLE booking_emails ADD COLUMN template_version INTEGER NOT NULL DEFAULT 1");
     this.sql.exec("CREATE TABLE IF NOT EXISTS google_mail_usage(id TEXT PRIMARY KEY,attempted_at INTEGER NOT NULL)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS google_mail_usage_time ON google_mail_usage(attempted_at)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS email_provider_limits(provider TEXT PRIMARY KEY,not_before INTEGER NOT NULL)");
@@ -572,16 +575,17 @@ export class NuevaAgenda {
           this.run("INSERT INTO google_mail_usage VALUES(?,?)",idempotencyKey,now);
         }
       }
+      const templateVersion=mail.template_version===2||(!mail.idempotency_key&&!mail.attempts&&!hasAmbiguity&&mail.state!=="sending")?2:1;
       const nextAttempts=mail.attempts+1;
-      const changed=this.run("UPDATE booking_emails SET state='sending',provider=?,attempts=?,idempotency_key=?,idem_started_at=?,ambiguous_since=?,updated_at=?,next_retry=? WHERE appointment=? AND state IN ('queued','failed','sending','ambiguous')",cfg.provider,nextAttempts,idempotencyKey,idemStartedAt,ambiguousSince,now,now+90000,apptId);
+      const changed=this.run("UPDATE booking_emails SET state='sending',provider=?,template_version=?,attempts=?,idempotency_key=?,idem_started_at=?,ambiguous_since=?,updated_at=?,next_retry=? WHERE appointment=? AND state IN ('queued','failed','sending','ambiguous')",cfg.provider,templateVersion,nextAttempts,idempotencyKey,idemStartedAt,ambiguousSince,now,now+90000,apptId);
       if(!changed)return null;
-      return {appt,mail,attempts:nextAttempts,hasAmbiguity,idempotencyKey,idemStartedAt,ambiguousSince,google};
+      return {appt,mail,templateVersion,attempts:nextAttempts,hasAmbiguity,idempotencyKey,idemStartedAt,ambiguousSince,google};
     });
     if(!claimed)return {skipped:true};
-    const {appt,mail,attempts,hasAmbiguity,idempotencyKey,idemStartedAt,ambiguousSince,google}=claimed;
+    const {appt,mail,templateVersion,attempts,hasAmbiguity,idempotencyKey,idemStartedAt,ambiguousSince,google}=claimed;
     const code=shortCode(appt.id);
     if(hasAmbiguity&&!google){
-      const rec=await reconcileBrevoEmail(cfg,{appointmentId:appt.id,toEmail:mail.recipient,subject:CONFIRMATION_SUBJECT,code,viewToken:mail.view_token,sinceMs:idemStartedAt||ambiguousSince});
+      const rec=await reconcileBrevoEmail(cfg,{appointmentId:appt.id,toEmail:mail.recipient,subject:confirmationSubject(code,templateVersion),code,viewToken:mail.view_token,sinceMs:idemStartedAt||ambiguousSince});
       const recAt=Date.now();
       if(rec.state==="sent"){
         this.run("UPDATE booking_emails SET state='sent',sent_at=?,next_retry=0,message_id=?,ambiguous_since=0,last_error='',updated_at=? WHERE appointment=? AND state='sending'",recAt,rec.messageId||mail.message_id||null,recAt,apptId);
@@ -603,13 +607,13 @@ export class NuevaAgenda {
     }
     const barberName=this.staffInfo(appt.barber)?.name||"Barbero asignado";
     const clientOrigin=safeHttpsOrigin(this.env.PUBLIC_CLIENT_ORIGIN)||DEFAULT_CLIENT_ORIGIN;
-    const tpl=buildConfirmationEmail({id:appt.id,code,customer:appt.customer,serviceName:appt.service_name,barberName,day:appt.day,start:appt.start,duration:appt.duration,viewToken:mail.view_token,clientOrigin,localPaymentDue:this.mpInfo(appt.id)?null:Math.max(0,appt.price-appt.paid)});
+    const tpl=buildConfirmationEmail({id:appt.id,code,customer:appt.customer,serviceName:appt.service_name,barberName,day:appt.day,start:appt.start,duration:appt.duration,viewToken:mail.view_token,clientOrigin,templateVersion,localPaymentDue:this.mpInfo(appt.id)?null:Math.max(0,appt.price-appt.paid)});
     const res=google?await sendGoogleAppsScriptEmail(cfg,{id:idempotencyKey,toEmail:mail.recipient,...tpl}):await sendBrevoEmail(cfg,{toEmail:mail.recipient,toName:appt.customer,...tpl,idempotencyKey,appointmentId:appt.id});
     const doneAt=Date.now();
     if(res.ok){
       let finalMsgId=res.messageId||"";
       if(!google&&res.deduplicated&&!finalMsgId){
-        const recAfter=await reconcileBrevoEmail(cfg,{appointmentId:appt.id,toEmail:mail.recipient,subject:CONFIRMATION_SUBJECT,code,viewToken:mail.view_token,sinceMs:idemStartedAt||doneAt});
+        const recAfter=await reconcileBrevoEmail(cfg,{appointmentId:appt.id,toEmail:mail.recipient,subject:confirmationSubject(code,templateVersion),code,viewToken:mail.view_token,sinceMs:idemStartedAt||doneAt});
         if(recAfter.state==="sent"&&recAfter.messageId)finalMsgId=recAfter.messageId;
       }
       this.run("UPDATE booking_emails SET state='sent',sent_at=?,next_retry=0,message_id=?,ambiguous_since=0,last_error='',updated_at=? WHERE appointment=? AND state='sending'",doneAt,finalMsgId||mail.message_id||null,doneAt,apptId);

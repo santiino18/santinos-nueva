@@ -12,7 +12,10 @@ const MONTHS = [
   "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"
 ];
 
+// Legacy exact subject remains accepted for already-attempted mail.
 export const CONFIRMATION_SUBJECT = "Santino’s | Tu turno está confirmado";
+export const confirmationSubject=(code,version=2)=>version===2&&typeof code==="string"&&/^SNT-[A-F0-9]{8}$/.test(code)&&code.length===12?CONFIRMATION_SUBJECT+" · "+code:CONFIRMATION_SUBJECT;
+export const validConfirmationSubject=subject=>typeof subject==="string"&&(subject===CONFIRMATION_SUBJECT||(subject.length===CONFIRMATION_SUBJECT.length+15&&subject===confirmationSubject(subject.slice(-12))));
 
 export function brevoConfig(env) {
   const apiKey = typeof env?.BREVO_API_KEY === "string" ? env.BREVO_API_KEY.trim() : "";
@@ -121,7 +124,7 @@ export function calendarData({ id, code, serviceName, barberName, day, start, du
   return { googleUrl, appleUrl, ics: icsLines.map(fold).join("\r\n") + "\r\n", startUTC, endUTC };
 }
 
-export function buildConfirmationEmail({ id, code, customer, serviceName, barberName, day, start, duration, viewToken, clientOrigin, localPaymentDue = null, demo = false }) {
+function buildLegacyConfirmationEmail({ id, code, customer, serviceName, barberName, day, start, duration, viewToken, clientOrigin, localPaymentDue = null, demo = false }) {
   const origin = safeHttpsOrigin(clientOrigin) || DEFAULT_CLIENT_ORIGIN;
   const longDate = formatLongDate(day);
   const hourStr = `${clock(start)} hs`;
@@ -244,6 +247,53 @@ ${button("https://wa.me/5493416806705","Contactar a Santino’s")}
   };
 }
 
+// Version 2: small, single-column, image-free HTML; same transactional
+// details and functional links as the original. No tracking or external assets.
+export function buildConfirmationEmail(input) {
+  if(input.templateVersion===1)return buildLegacyConfirmationEmail(input);
+  const {id,code,customer,serviceName,barberName,day,start,duration,viewToken,clientOrigin,localPaymentDue=null,demo=false}=input;
+  const origin=safeHttpsOrigin(clientOrigin)||DEFAULT_CLIENT_ORIGIN;
+  const viewUrl=demo?origin+"/":origin+"/?turno="+encodeURIComponent(viewToken);
+  const cal=calendarData({id,code,serviceName:demo?"PRUEBA · "+serviceName:serviceName,barberName,day,start,duration,viewToken,clientOrigin:demo?"":origin,demo});
+  const appleUrl=demo?"https://santinos-nueva.s15472173.workers.dev/assets/email-demo.ics":cal.appleUrl;
+  const date=formatLongDate(day),hour=clock(start)+" hs",dur=duration+" min";
+  const cash=Number.isInteger(localPaymentDue)&&localPaymentDue>=0;
+  const amount=cash?"$ "+localPaymentDue.toLocaleString("es-AR"):"";
+  const subject=demo?CONFIRMATION_SUBJECT:confirmationSubject(code);
+  const cta=demo?"Abrir sitio de turnos (demo)":"Consultar mi turno";
+  const wa="https://wa.me/5493416806705";
+  const e=escHTML;
+  const link=(url,label)=>'<a href="'+e(url)+'" style="color:#214000;text-decoration:underline;font-weight:bold">'+e(label)+'</a>';
+  const htmlContent=`<!doctype html><html lang="es-AR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${e(subject)}</title></head>
+<body style="margin:0;background:#f4f3ed;color:#191a16;font-family:Arial,Helvetica,sans-serif;font-size:16px;line-height:1.5">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f3ed"><tr><td align="center" style="padding:12px 8px">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:520px;background:#ffffff;border:1px solid #deded4"><tr><td style="background:#171814;color:#fff;padding:20px 22px;border-bottom:5px solid #c8ff3d"><strong style="font-size:23px;letter-spacing:2px">SANTINO’S</strong><br><span style="font-size:12px;letter-spacing:3px;color:#c8ff3d">BARBERÍA · ROSARIO</span></td></tr>
+<tr><td style="padding:22px">
+${demo?'<p style="font-weight:bold;color:#713d00;background:#fff0bf;padding:10px">PRUEBA DE DISEÑO · SIN RESERVA REAL</p>':''}
+<p style="font-size:12px;letter-spacing:1px;font-weight:bold;color:#365700;margin:0 0 7px">RESERVA CONFIRMADA</p>
+<h1 style="font-size:27px;line-height:1.18;margin:0 0 14px">Tu turno está confirmado.</h1>
+<p style="margin:0 0 16px">Hola, <strong>${e(customer)}</strong>. Te esperamos en Santino’s.</p>
+<div style="padding:14px;background:#eef4db;border-left:4px solid #769a26;margin:0 0 16px"><strong style="font-size:22px">${e(hour)}</strong><br>${e(date)}</div>
+<p style="margin:0 0 16px"><strong>Servicio:</strong> ${e(serviceName)}<br><strong>Barbero:</strong> ${e(barberName)}<br><strong>Duración:</strong> ${e(dur)}<br><strong>Código:</strong> ${e(code)}${cash?'<br><strong>Forma de pago:</strong> Pago en el local<br><strong>Importe pendiente:</strong> '+e(amount):''}<br><strong>Dirección:</strong> ${e(ADDRESS)}</p>
+<p style="margin:20px 0"><a href="${e(viewUrl)}" style="display:inline-block;background:#c8ff3d;color:#171814;font-size:16px;line-height:24px;font-weight:bold;text-decoration:none;padding:13px 20px;border:1px solid #769a26;border-radius:5px">${e(cta)}</a></p>
+<p style="margin:0 0 10px">Agregá el turno a tu calendario:<br>${link(cal.googleUrl,"Google Calendar")} · ${link(appleUrl,"Apple Calendar")}</p>
+<p style="margin:0 0 10px">${link(MAPS_URL,"Cómo llegar")} · ${link(wa,"WhatsApp de Santino’s")}</p>
+<p style="font-size:13px;color:#53574c;margin:18px 0 0">${demo?"Mensaje de demostración, no corresponde a una reserva real.":cash?"Este correo confirma tu reserva; no acredita ningún pago.":"Este correo confirma tu reserva de turno."}</p>
+</td></tr></table></td></tr></table></body></html>`;
+  const textContent=[
+    "SANTINO’S BARBERÍA · ROSARIO",
+    demo?"PRUEBA DE DISEÑO · SIN RESERVA REAL":"Tu turno está confirmado.",
+    "", "Hola, "+customer+". Te esperamos en Santino’s.",
+    date+" · "+hour,
+    "Servicio: "+serviceName,"Barbero: "+barberName,"Duración: "+dur,"Código: "+code,
+    ...(cash?["Forma de pago: Pago en el local","Importe pendiente: "+amount]:[]),
+    "Dirección: "+ADDRESS,"",cta+": "+viewUrl,"Google Calendar: "+cal.googleUrl,"Apple Calendar: "+appleUrl,
+    "Cómo llegar: "+MAPS_URL,"WhatsApp de Santino’s: "+wa,"",
+    demo?"Mensaje de demostración, no corresponde a una reserva real.":cash?"Este correo confirma tu reserva; no acredita ningún pago.":"Este correo confirma tu reserva de turno."
+  ].join("\n");
+  return {subject,htmlContent,textContent};
+}
+
 export const BREVO_IDEMPOTENCY_WINDOW_MS = 25 * 60 * 1000;
 const BREVO_EMAILS_URL = "https://api.brevo.com/v3/smtp/emails";
 const safeMsgId = (raw) => {
@@ -252,6 +302,7 @@ const safeMsgId = (raw) => {
 };
 
 export async function sendBrevoEmail(cfg, { toEmail, toName, subject, htmlContent, textContent, idempotencyKey, appointmentId }) {
+  if(!validConfirmationSubject(subject))return {ok:false,deduplicated:false,status:0,messageId:"",permanent:true,ambiguous:false,reason:"invalid_confirmation_subject"};
   const payload = {
     sender: { name: cfg.senderName, email: cfg.senderEmail },
     to: [{ email: toEmail, name: toName || "Cliente" }],
