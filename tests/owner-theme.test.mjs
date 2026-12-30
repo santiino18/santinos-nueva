@@ -32,7 +32,7 @@ test('actual owner entry includes exactly one theme, with the control visible be
 });
 test('automatic preference follows system and explicit selections persist without touching any other storage',()=>{
  const h=harness({systemLight:true});
- assert.equal(h.root['data-santino-theme'],'light');assert.equal(h.meta.content,'#f7f8f3');assert.equal(h.select.value,'auto');
+ assert.equal(h.root['data-santino-theme'],'light');assert.equal(h.meta.content,'#f4f5f5');assert.equal(h.select.value,'auto');
  h.system(false);assert.equal(h.root['data-santino-theme'],'dark');
  h.change('light');h.system(false);assert.equal(h.root['data-santino-theme'],'light');assert.equal(h.stored.get('santino-client-theme-v1'),'light');
  h.change('dark');h.system(true);assert.equal(h.root['data-santino-theme'],'dark');
@@ -41,4 +41,13 @@ test('automatic preference follows system and explicit selections persist withou
 });
 test('blocked local storage preserves working OS detection and manual choice',()=>{
  const h=harness({blocked:true,systemLight:true});assert.equal(h.root['data-santino-theme'],'light');h.change('dark');assert.equal(h.root['data-santino-theme'],'dark');
+});
+
+test('light theme uses a neutral pearl-gray surface hierarchy while preserving branding',()=>{
+ const style=page.match(/<style id="santino-theme-style">([\s\S]*?)<\/style>/)[1];
+ for(const [name,value] of Object.entries({bg:'#f4f5f5',outer:'#e9ebec',card:'#fcfcfd',field:'#eff1f1',line:'#cdd2d3',lime:'#466500',selected:'#eaf5d1'})) assert.ok(style.includes('--'+name+':'+value),name);
+ assert.match(style,/\.btn\.primary\{background:#c8ff3d/);
+ assert.match(style,/background:#e7eaeb/);
+ assert.match(style,/border-color:#d7dcdd/);
+ assert.equal(harness({saved:'dark',systemLight:true}).meta.content,'#100c09');
 });
