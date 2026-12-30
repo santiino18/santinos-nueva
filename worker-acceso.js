@@ -1,3 +1,4 @@
+import {ownerThemeUI} from "./owner-theme.js";
 import {ownerMailDelivery,ownerMailPage} from "./owner-mail-status.js";
 import {archiveBlock,ownerArchivePage,verifiedUnpaidOrder} from "./owner-archive.js";
 import {ACTIVE_BOOKING_LIMIT,bookingPhoneKeys,sameBookingPhone} from "./booking-limit.js";
@@ -112,12 +113,12 @@ async function derive(pass,salt){
  return salt+":"+hex(input);
 }
 async function proof(secret,raw){const key=await crypto.subtle.importKey("raw",enc.encode(secret),{name:"HMAC",hash:"SHA-256"},false,["sign"]);return hex(await crypto.subtle.sign("HMAC",key,enc.encode("santino-nueva:"+raw)))}
-const ownerPage=ownerMailPage(ownerArchivePage(ownerHTML.replace(
+const ownerPage=ownerThemeUI(ownerMailPage(ownerArchivePage(ownerHTML.replace(
     'if(isOwner&&t.status==="done")return locked||paid||["refunded","charged_back"].includes(t.mp_state)?check:action(t.paid?"Editar cobro":"Registrar cobro",t.id,"paid",t.version,"shine");',
     'if(isOwner&&t.status==="done")return (locked||paid||["refunded","charged_back"].includes(t.mp_state)?check:action(t.paid?"Editar cobro":"Registrar cobro",t.id,"paid",t.version,"shine"))+(t.mp_mode!=="test"?\'<button type="button" class="btn small" data-review-link="\'+E(t.id)+\'">Enlace de opinión</button>\':"");'
   ).replace('</section><footer class="barfooter">',ownerReviewsHTML+'</section><footer class="barfooter">')
   .replace('async function loadSlots(){bookServices();','async function loadSlots(){note("book-error","");bookServices();')
-  .replace('a.slots.length?"Elegí horario":"Sin disponibilidad")','a.slots.length?"Elegí horario":a.closure?"Fecha cerrada":"Sin disponibilidad");note("book-error",a.closure?"Cerrado: "+a.closure:"")')));
+  .replace('a.slots.length?"Elegí horario":"Sin disponibilidad")','a.slots.length?"Elegí horario":a.closure?"Fecha cerrada":"Sin disponibilidad");note("book-error",a.closure?"Cerrado: "+a.closure:"")'))));
 export default {fetch(req,env){
   if(!validSecret(env.OWNER_PASSWORD))return error("El dueño todavía no habilitó la agenda.",503);
   return serve(req,env,"owner",ownerPage);
