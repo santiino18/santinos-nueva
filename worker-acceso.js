@@ -576,7 +576,8 @@ export class NuevaAgenda {
           this.run("INSERT INTO google_mail_usage VALUES(?,?)",idempotencyKey,now);
         }
       }
-      const templateVersion=mail.template_version===2||(!mail.idempotency_key&&!mail.attempts&&!hasAmbiguity&&mail.state!=="sending")?2:1;
+      const fresh=!mail.idempotency_key&&!mail.attempts&&!hasAmbiguity&&mail.state!=="sending";
+      const templateVersion=mail.template_version===3?3:mail.template_version===2?2:fresh?(cfg.provider==="brevo"&&cfg.templateId===6?3:2):1;
       const nextAttempts=mail.attempts+1;
       const changed=this.run("UPDATE booking_emails SET state='sending',provider=?,template_version=?,attempts=?,idempotency_key=?,idem_started_at=?,ambiguous_since=?,updated_at=?,next_retry=? WHERE appointment=? AND state IN ('queued','failed','sending','ambiguous')",cfg.provider,templateVersion,nextAttempts,idempotencyKey,idemStartedAt,ambiguousSince,now,now+90000,apptId);
       if(!changed)return null;
@@ -609,7 +610,7 @@ export class NuevaAgenda {
     const barberName=this.staffInfo(appt.barber)?.name||"Barbero asignado";
     const clientOrigin=safeHttpsOrigin(this.env.PUBLIC_CLIENT_ORIGIN)||DEFAULT_CLIENT_ORIGIN;
     const tpl=buildConfirmationEmail({id:appt.id,code,customer:appt.customer,serviceName:appt.service_name,barberName,day:appt.day,start:appt.start,duration:appt.duration,viewToken:mail.view_token,clientOrigin,templateVersion,localPaymentDue:this.mpInfo(appt.id)?null:Math.max(0,appt.price-appt.paid)});
-    const res=google?await sendGoogleAppsScriptEmail(cfg,{id:idempotencyKey,toEmail:mail.recipient,...tpl}):await sendBrevoEmail(cfg,{toEmail:mail.recipient,toName:appt.customer,...tpl,idempotencyKey,appointmentId:appt.id});
+    const res=google?await sendGoogleAppsScriptEmail(cfg,{id:idempotencyKey,toEmail:mail.recipient,...tpl}):await sendBrevoEmail(cfg,{toEmail:mail.recipient,toName:appt.customer,...tpl,templateVersion,idempotencyKey,appointmentId:appt.id});
     const doneAt=Date.now();
     if(res.ok){
       let finalMsgId=res.messageId||"";

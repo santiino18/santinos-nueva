@@ -14,14 +14,14 @@ const MONTHS = [
 
 // Legacy exact subject remains accepted for already-attempted mail.
 export const CONFIRMATION_SUBJECT = "Santino’s | Tu turno está confirmado";
-export const confirmationSubject=(code,version=2)=>version===2&&typeof code==="string"&&/^SNT-[A-F0-9]{8}$/.test(code)&&code.length===12?CONFIRMATION_SUBJECT+" · "+code:CONFIRMATION_SUBJECT;
+export const confirmationSubject=(code,version=2)=>[2,3].includes(version)&&typeof code==="string"&&/^SNT-[A-F0-9]{8}$/.test(code)&&code.length===12?CONFIRMATION_SUBJECT+" · "+code:CONFIRMATION_SUBJECT;
 export const validConfirmationSubject=subject=>typeof subject==="string"&&(subject===CONFIRMATION_SUBJECT||(subject.length===CONFIRMATION_SUBJECT.length+15&&subject===confirmationSubject(subject.slice(-12))));
 
 export function brevoConfig(env) {
   const apiKey = typeof env?.BREVO_API_KEY === "string" ? env.BREVO_API_KEY.trim() : "";
   const senderEmail = typeof env?.BREVO_SENDER_EMAIL === "string" ? env.BREVO_SENDER_EMAIL.trim() : "";
   if (apiKey.length < 16 || !emailOK(senderEmail)) return null;
-  return { apiKey, senderEmail, senderName: "Santino’s Barbería" };
+  return { apiKey, senderEmail, senderName: "Santino’s Barbería", templateId:String(env?.BREVO_TEMPLATE_ID||"")==="6"?6:null };
 }
 
 export function safeHttpsOrigin(value) {
@@ -291,7 +291,8 @@ ${demo?'<p style="font-weight:bold;color:#713d00;background:#fff0bf;padding:10px
     "Cómo llegar: "+MAPS_URL,"WhatsApp de Santino’s: "+wa,"",
     demo?"Mensaje de demostración, no corresponde a una reserva real.":cash?"Este correo confirma tu reserva; no acredita ningún pago.":"Este correo confirma tu reserva de turno."
   ].join("\n");
-  return {subject,htmlContent,textContent};
+  const brevoParams={customer:String(customer||"Cliente"),hour,date,service:String(serviceName),barber:String(barberName),duration:dur,code:String(code),viewUrl,googleUrl:cal.googleUrl,appleUrl,paymentText:cash?"Pago en el local · Importe pendiente: "+amount:"Confirmación de reserva de turno."};
+  return {subject,htmlContent,textContent,brevoParams};
 }
 
 export const BREVO_IDEMPOTENCY_WINDOW_MS = 25 * 60 * 1000;
@@ -301,7 +302,8 @@ const safeMsgId = (raw) => {
   return /^[A-Za-z0-9_.@<>-]{1,160}$/.test(s) ? s : "";
 };
 
-export async function sendBrevoEmail(cfg, { toEmail, toName, subject, htmlContent, textContent, idempotencyKey, appointmentId }) {
+export async function sendBrevoEmail(cfg, { toEmail, toName, subject, htmlContent, textContent, idempotencyKey, appointmentId, brevoParams, templateVersion }) {
+  if(templateVersion===3&&(!cfg.templateId||!brevoParams))return {ok:false,deduplicated:false,status:0,messageId:"",permanent:false,ambiguous:false,reason:"template_config_missing"};
   if(!validConfirmationSubject(subject))return {ok:false,deduplicated:false,status:0,messageId:"",permanent:true,ambiguous:false,reason:"invalid_confirmation_subject"};
   const payload = {
     sender: { name: cfg.senderName, email: cfg.senderEmail },
@@ -310,6 +312,10 @@ export async function sendBrevoEmail(cfg, { toEmail, toName, subject, htmlConten
     htmlContent,
     textContent
   };
+  if(templateVersion===3){
+    delete payload.htmlContent; delete payload.textContent;
+    payload.templateId=cfg.templateId; payload.params=brevoParams;
+  }
   const customHeaders = {};
   if (idempotencyKey) customHeaders.idempotencyKey = idempotencyKey;
   if (appointmentId) customHeaders["X-Mailin-Custom"] = "santino_appt:" + appointmentId;
