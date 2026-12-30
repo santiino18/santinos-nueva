@@ -1212,7 +1212,7 @@ await test("Concurrency: repeated same checkout during provider delay issues one
 });
 await test("Concurrency: MP overload returns retryable 503 before reservation; retry same request succeeds",async()=>{
  const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie),day=h.nextOpenDay(3);
- const orders=Array.from({length:9},(_,i)=>({barber,service:"corte",day,start:600+60*i,customer:"Fixture",phone:"3410000000",email:`test${i}@example.com`,request_id:crypto.randomUUID()}));
+ const orders=Array.from({length:9},(_,i)=>({barber,service:"corte",day,start:600+60*i,customer:"Fixture",phone:"34100000"+String(i).padStart(2,"0"),email:`test${i}@example.com`,request_id:crypto.randomUUID()}));
  const call=(body,i)=>h.call("client","/api/mp/start",{method:"POST",body,ip:"198.51.100."+(i+30)});
  const gate=latch();mpPostGate=gate.promise;
  const pending=orders.slice(0,8).map(call);
@@ -1479,4 +1479,84 @@ await test("Owner: recent local reservations remain visible outside current date
  assert(upcoming.turns.some(x=>x.id===v.reference));
  assert.equal((await h.call("client","/api/dashboard")).status,404);
  assert.equal((await h.call("owner","/api/dashboard")).status,401);
+});
+
+await test("Booking quota: four concurrent mixed cash/MP requests for equivalent numbers allow only three",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie),day=h.nextOpenDay(3);
+ const phones=["(341) 555-0101","+54 9 341 555 0101","0341 15 5550101","0054 341 5550101"];
+ const bodies=phones.map((phone,i)=>({barber,service:"corte",day,start:600+60*i,customer:"Fixture",phone,email:"limit"+i+"@example.com",request_id:crypto.randomUUID()}));
+ const call=(body,i)=>h.call("client",i%2?"/api/mp/start":"/api/request",{method:"POST",body,ip:"198.51.100."+String(i+50)});
+ const responses=await Promise.all(bodies.map(call));
+ const rejected=responses.findIndex(r=>r.status===409);
+ assert(rejected>=0);assert.equal(responses.filter(r=>r.status===201).length,3);
+ assert.equal((await responses[rejected].json()).code,"booking_limit");
+ assert.equal(h.storage.db.prepare("SELECT COUNT(*) n FROM appointments").get().n,3);
+ assert.equal(h.storage.db.prepare("SELECT COUNT(*) n FROM booking_emails").get().n,3);
+ assert.equal(mpCalls.filter(x=>x.method==="POST"&&x.path==="/v1/orders").length,responses.filter((r,i)=>r.status===201&&i%2).length);
+ const accepted=responses.findIndex(r=>r.status===201);
+ assert.equal((await call(bodies[accepted],accepted)).status,200);
+ assert.equal(h.storage.db.prepare("SELECT COUNT(*) n FROM appointments").get().n,3);
+ const different=await call({...bodies[rejected],phone:"3415550102",request_id:crypto.randomUUID()},rejected);
+ assert.equal(different.status,201);
+});
+
+await test("Booking quota: existing bookings, cash cancellation, expiry, completed and past slots; manual override",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie),day=h.nextOpenDay(3);
+ const base={barber,service:"corte",day,customer:"Fixture",phone:"3415550123"};
+ let seq=0;const send=(start,extra={})=>h.call("client","/api/request",{method:"POST",ip:"198.51.100."+String(100+seq++),body:{...base,start,request_id:crypto.randomUUID(),...extra}});
+ const first=await (await send(600)).json();
+ const second=await (await send(660)).json();
+ const third=await (await send(720)).json();
+ assert.equal((await send(780)).status,409);
+ // Seed the same lifecycle states a legacy appointment can have; preserve original records.
+ const db=h.storage.db;
+ db.prepare("UPDATE appointments SET status='cancelled' WHERE id=?").run(first.reference);
+ const fourth=await (await send(780)).json();assert(fourth.ok);
+ db.prepare("UPDATE appointments SET status='pending',expires=? WHERE id=?").run(Date.now()-1000,second.reference);
+ const fifth=await (await send(840)).json();assert(fifth.ok);
+ assert.equal(db.prepare("SELECT status FROM appointments WHERE id=?").get(second.reference).status,"expired");
+ db.prepare("UPDATE appointments SET status='done' WHERE id=?").run(third.reference);
+ const sixth=await (await send(900)).json();assert(sixth.ok);
+ db.prepare("UPDATE appointments SET day='2000-01-01' WHERE id=?").run(fourth.reference);
+ const seventh=await (await send(960)).json();assert(seventh.ok);
+ assert.equal((await send(1020)).status,409);
+ const override=await h.call("owner","/api/book",{method:"POST",cookie,body:{...base,start:1020,request_id:crypto.randomUUID()}});
+ assert.equal(override.status,201);
+});
+
+await test("Booking quota: pending live hold consumes quota; sandbox orders do not and are not blocked",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie),day=h.nextOpenDay(3);
+ const base={barber,service:"corte",day,customer:"Fixture",phone:"3415550124",email:"quota@example.com"};
+ const send=(path,start)=>h.call("client",path,{method:"POST",body:{...base,start,request_id:crypto.randomUUID()}});
+ assert.equal((await send("/api/request",600)).status,201);
+ assert.equal((await send("/api/request",660)).status,201);
+ const online=await send("/api/mp/start",720);assert.equal(online.status,201);
+ const v=await online.json();
+ assert.equal(v.booking,"pending");
+ assert.equal((await send("/api/mp/start",780)).status,409);
+ // A protected online hold cannot evade quota merely by running past its timeout.
+ h.storage.db.prepare("UPDATE appointments SET expires=? WHERE id=?").run(Date.now()-1000,v.reference);
+ assert.equal((await send("/api/request",780)).status,409);
+ // Same database, switch to simulated sandbox config.
+ h.env.MP_MODE="test";h.env.MP_ACCESS_TOKEN=MP_TEST_TOKEN;mpModeSim="test";
+ const sandbox=await send("/api/mp/start",780);
+ assert.equal(sandbox.status,201);assert.equal((await sandbox.json()).mode,"test");
+ // Release live hold without modifying the sandbox record.
+ h.storage.db.prepare("UPDATE appointments SET status='cancelled' WHERE id=?").run(v.reference);
+ assert.equal((await send("/api/request",840)).status,201);
+});
+
+await test("Booking quota: a visit still underway today counts until its scheduled end",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie),day=h.nextOpenDay(3);
+ const base={barber,service:"corte",day,customer:"Fixture",phone:"3415550125"};
+ const send=(start,ip)=>h.call("client","/api/request",{method:"POST",ip,body:{...base,start,request_id:crypto.randomUUID()}});
+ const first=await (await send(600,"198.51.100.80")).json();
+ assert.equal((await send(660,"198.51.100.81")).status,201);
+ assert.equal((await send(720,"198.51.100.82")).status,201);
+ const local=new Date(Date.now()-10800000),today=local.toISOString().slice(0,10),minute=local.getUTCHours()*60+local.getUTCMinutes();
+ const db=h.storage.db;
+ db.prepare("UPDATE appointments SET day=?,start=?,duration=? WHERE id=?").run(today,minute,40,first.reference);
+ assert.equal((await send(780,"198.51.100.83")).status,409);
+ db.prepare("UPDATE appointments SET start=?,duration=1 WHERE id=?").run(minute-1,first.reference);
+ assert.equal((await send(780,"198.51.100.84")).status,201);
 });

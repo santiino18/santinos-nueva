@@ -50,5 +50,10 @@
   },
   "ai": {
     "binding": "AI"
+  },
+  // Isolated preview namespaces (same class in this worker, never production data).
+  // No production payment/email secrets are copied. Owner auth stays fail-closed.
+  "previews": {
+    "durable_objects":{"bindings":[{"name":"AGENDA","class_name":"NuevaAgenda"},{"name":"REVIEWS","class_name":"SantinoReviews"}]}
   }
 }
