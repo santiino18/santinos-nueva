@@ -1,3 +1,4 @@
+import {retryAfterMs} from "./mail-delivery.js";
 // Transactional reservation confirmation emails via Brevo REST API + RFC 5545 (.ics) / Google Calendar links.
 // IMPORTANT: These emails are reservation confirmations only — never payment receipts or invoices.
 import { emailOK } from "./mp-prueba.js";
@@ -295,7 +296,8 @@ ${demo?'<p style="font-weight:bold;color:#713d00;background:#fff0bf;padding:10px
   return {subject,htmlContent,textContent,brevoParams};
 }
 
-export const BREVO_IDEMPOTENCY_WINDOW_MS = 25 * 60 * 1000;
+// Brevo documents a 15-minute TTL. Leave a 3-minute safety margin.
+export const BREVO_IDEMPOTENCY_WINDOW_MS = 12 * 60 * 1000;
 const BREVO_EMAILS_URL = "https://api.brevo.com/v3/smtp/emails";
 const safeMsgId = (raw) => {
   const s = typeof raw === "string" ? raw : "";
@@ -346,7 +348,7 @@ export async function sendBrevoEmail(cfg, { toEmail, toName, subject, htmlConten
       return { ok: false, deduplicated: false, status: r.status, messageId: "", permanent: true, ambiguous: false, reason: `http_${r.status}` };
     }
     if ([401, 403, 429].includes(r.status)) {
-      return { ok: false, deduplicated: false, status: r.status, messageId: "", permanent: false, ambiguous: false, reason: `http_${r.status}` };
+      return { ok: false, deduplicated: false, status: r.status, messageId: "", permanent: false, ambiguous: false, retryAfterMs: retryAfterMs(r.headers.get("retry-after")), reason: `http_${r.status}` };
     }
     return { ok: false, deduplicated: false, status: r.status, messageId: "", permanent: false, ambiguous: true, reason: `http_${r.status}` };
   } catch {

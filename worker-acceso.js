@@ -1,3 +1,5 @@
+import {validBookingEmail} from "./mail-address.js";
+import {getBrevoDelivery,nextDeliveryCheck,terminalDelivery} from "./mail-delivery.js";
 import {ownerThemeUI} from "./owner-theme.js";
 import {ownerMailDelivery,ownerMailPage} from "./owner-mail-status.js";
 import {archiveBlock,ownerArchivePage,verifiedUnpaidOrder} from "./owner-archive.js";
@@ -178,6 +180,13 @@ export class NuevaAgenda {
     // Default legacy is safe even if migration is interrupted; a new version
     // is selected and persisted atomically only for an unattempted message.
     if(!mailColumns.some(c=>c.name==="template_version"))this.sql.exec("ALTER TABLE booking_emails ADD COLUMN template_version INTEGER NOT NULL DEFAULT 1");
+    // Additive delivery telemetry. "sent" retains its historical acceptance meaning.
+    for(const [name,definition] of [
+      ["delivery_state","TEXT NOT NULL DEFAULT ''"],["delivery_checked_at","INTEGER NOT NULL DEFAULT 0"],
+      ["delivery_next_check","INTEGER NOT NULL DEFAULT 0"],["delivery_checks","INTEGER NOT NULL DEFAULT 0"],
+      ["delivery_event_at","INTEGER NOT NULL DEFAULT 0"]
+    ])if(!mailColumns.some(c=>c.name===name))this.sql.exec("ALTER TABLE booking_emails ADD COLUMN "+name+" "+definition);
+    this.sql.exec("CREATE INDEX IF NOT EXISTS booking_email_delivery_due ON booking_emails(delivery_next_check) WHERE delivery_next_check>0");
     this.sql.exec("CREATE TABLE IF NOT EXISTS google_mail_usage(id TEXT PRIMARY KEY,attempted_at INTEGER NOT NULL)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS google_mail_usage_time ON google_mail_usage(attempted_at)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS email_provider_limits(provider TEXT PRIMARY KEY,not_before INTEGER NOT NULL)");
@@ -273,9 +282,10 @@ export class NuevaAgenda {
   create(p,who,payment=null,reqOrigin=""){
     const automatic=p.barber==="any"&&!who,choice=p.barber,s=catalog(p.service),client=txt(p.customer,70),tel=phone(p.phone);
     const rawEmail=p.email===undefined||p.email===null?"":String(p.email).trim();
-    if(rawEmail&&!emailOK(rawEmail))return error("Ingresá un correo electrónico válido.");
+    if(rawEmail&&(!emailOK(rawEmail)||!validBookingEmail(rawEmail)))return error("Ingresá un correo electrónico válido.");
     const cleanEmail=rawEmail?rawEmail.toLowerCase():"";
     const isTest=payment?.mode==="test";
+    if(!who&&!isTest&&!cleanEmail)return error("Ingresá un correo válido para recibir la confirmación del turno.");
     const storedEmail=isTest?"":cleanEmail;
     let b=automatic?null:this.staffInfo(choice);
     if((!automatic&&!b)||!s||!client||!tel||!dateOK(p.day)||!int(p.start,0,1439))return error("Revisá cliente, teléfono, servicio y horario.");
@@ -284,8 +294,11 @@ export class NuevaAgenda {
     const key=p.request_id?((payment?"client-mp":who?.role||"client")+":"+p.request_id):null;
     const previous=key?this.row("SELECT * FROM appointments WHERE request_key=?",key):null;
     if(previous){
+      const previousMail=this.mailInfo(previous.id);
+      if(!who&&!isTest&&previousMail?.recipient&&previousMail.recipient!==cleanEmail)return error("El correo cambió. Iniciá una nueva solicitud.",409);
       if((previous.request_choice||previous.barber)!==choice||previous.service!==s.id||previous.day!==p.day||previous.start!==p.start||previous.customer!==client||previous.phone!==tel)return error("Los datos cambiaron. Iniciá una nueva solicitud.",409);
       if(["expired","cancelled","absent"].includes(previous.status))return error("La solicitud anterior ya no está activa. Elegí un horario nuevo.",409);
+      if(previous.status==="booked"&&previousMail?.recipient&&["queued","failed","ambiguous"].includes(previousMail.state)&&previousMail.next_retry>0&&previousMail.next_retry<=Date.now())this.dispatchInBackground(previous.id);
       return this.bookingReply(previous,this.staffInfo(previous.barber),200);
     }
     const closure=closureReason(p.day);
@@ -480,6 +493,9 @@ export class NuevaAgenda {
     try{
       while(processed<MAIL_DRAIN_LIMIT){
         const now=Date.now();
+        // Repair only recent, never-attempted outbox rows for genuinely confirmed
+        // bookings. Old, test, cancelled, or possibly-sent records require review.
+        this.run("UPDATE booking_emails SET state='queued',queued_at=?,next_retry=?,updated_at=?,last_error='' WHERE state='idle' AND recipient<>'' AND attempts=0 AND sent_at=0 AND provider='' AND idempotency_key='' AND ambiguous_since=0 AND EXISTS (SELECT 1 FROM appointments t WHERE t.id=booking_emails.appointment AND t.status='booked' AND t.created>=?) AND NOT EXISTS (SELECT 1 FROM mp_orders m WHERE m.appointment=booking_emails.appointment AND (m.mode='test' OR m.state<>'paid'))",now,now,now,now-900000);
         // Formerly these rows could remain perpetually due after a cancellation or completion.
         this.run("UPDATE booking_emails SET state=CASE WHEN state='ambiguous' THEN 'ambiguous_halted' ELSE 'permanent_error' END,last_error='turno_no_confirmado',next_retry=0,updated_at=? WHERE next_retry>0 AND state IN ('queued','failed','ambiguous') AND (recipient='' OR NOT EXISTS (SELECT 1 FROM appointments t WHERE t.id=booking_emails.appointment AND t.status='booked') OR EXISTS (SELECT 1 FROM mp_orders m WHERE m.appointment=booking_emails.appointment AND m.mode='test'))",now);
         // A stale sending claim is ambiguous; never discard its key or resend blindly.
@@ -518,6 +534,42 @@ export class NuevaAgenda {
       }
     }finally{await this.scheduleMP()}
   }
+  async checkBrevoDeliveries(){
+    const cfg=brevoConfig(this.env),now=Date.now();
+    if(!cfg){
+      // A removed secret must not cause a one-second alarm loop.
+      this.run("UPDATE booking_emails SET delivery_state=CASE WHEN sent_at<? THEN 'review' ELSE delivery_state END,delivery_next_check=CASE WHEN sent_at<? THEN 0 ELSE ? END WHERE provider='brevo' AND state='sent' AND delivery_next_check>0 AND delivery_next_check<=?",now-172800000,now-172800000,now+300000,now);
+      return;
+    }
+    const cooldown=this.row("SELECT not_before FROM email_provider_limits WHERE provider='brevo_events'")?.not_before||0;
+    if(cooldown>now){
+      this.run("UPDATE booking_emails SET delivery_next_check=MAX(delivery_next_check,?) WHERE provider='brevo' AND state='sent' AND delivery_next_check>0 AND delivery_next_check<=?",cooldown,now);
+      return;
+    }
+    const due=this.rows("SELECT appointment,recipient,message_id,sent_at,delivery_checks FROM booking_emails WHERE provider='brevo' AND state='sent' AND delivery_next_check>0 AND delivery_next_check<=? ORDER BY delivery_next_check LIMIT 12",now);
+    // Claim before awaiting. A restart can safely repeat this read-only provider lookup.
+    for(let i=0;i<due.length;i+=3){
+      await Promise.allSettled(due.slice(i,i+3).map(async m=>{
+        const claimed=this.run("UPDATE booking_emails SET delivery_next_check=? WHERE appointment=? AND delivery_next_check>0 AND delivery_next_check<=?",now+60000,m.appointment,now);
+        if(!claimed)return;
+        const result=await getBrevoDelivery(cfg,{messageId:m.message_id,email:m.recipient,since:m.sent_at});
+        const at=Date.now(),checks=m.delivery_checks+1;
+        if(result.reason==="events_http_429"){
+          const until=at+Math.max(60000,result.retryAfterMs||0);
+          this.run("INSERT INTO email_provider_limits VALUES('brevo_events',?) ON CONFLICT(provider) DO UPDATE SET not_before=MAX(not_before,excluded.not_before)",until);
+          this.run("UPDATE booking_emails SET delivery_next_check=?,delivery_checked_at=? WHERE appointment=? AND state='sent'",until,at,m.appointment);
+          return;
+        }
+        const state=result.event?.state||"accepted";
+        const terminal=terminalDelivery(state);
+        const next=terminal?0:nextDeliveryCheck(checks,m.sent_at,at);
+        const finalState=!terminal&&!next?"review":state;
+        this.run("UPDATE booking_emails SET delivery_state=?,delivery_checked_at=?,delivery_event_at=MAX(delivery_event_at,?),delivery_checks=?,delivery_next_check=? WHERE appointment=? AND provider='brevo' AND state='sent'",
+          finalState,at,result.event?.at||0,checks,next?Math.max(next,at+(result.retryAfterMs||0)):0,m.appointment);
+      }));
+    }
+    if(due.length)this.broadcast();
+  }
   async dispatchEmail(apptId){
     const now=Date.now();
     const cfg=this.selectedMailConfig();
@@ -530,6 +582,13 @@ export class NuevaAgenda {
         await this.scheduleMP();
       }
       return {deferred:true};
+    }
+    if(cfg.provider==="brevo"){
+      const until=this.row("SELECT not_before FROM email_provider_limits WHERE provider='brevo'")?.not_before||0;
+      if(until>now){
+        this.run("UPDATE booking_emails SET next_retry=MAX(next_retry,?),last_error='brevo_cooldown' WHERE appointment=? AND state IN ('queued','failed','ambiguous') AND next_retry>0",until,apptId);
+        return {deferred:true};
+      }
     }
     const claimed=this.ctx.storage.transactionSync(()=>{
       const appt=this.row("SELECT * FROM appointments WHERE id=?",apptId);
@@ -591,6 +650,8 @@ export class NuevaAgenda {
       const recAt=Date.now();
       if(rec.state==="sent"){
         this.run("UPDATE booking_emails SET state='sent',sent_at=?,next_retry=0,message_id=?,ambiguous_since=0,last_error='',updated_at=? WHERE appointment=? AND state='sending'",recAt,rec.messageId||mail.message_id||null,recAt,apptId);
+        if(rec.messageId)this.run("UPDATE booking_emails SET delivery_state='accepted',delivery_next_check=?,delivery_checks=0 WHERE appointment=? AND state='sent'",recAt+60000,apptId);
+        else this.run("UPDATE booking_emails SET delivery_state='review' WHERE appointment=? AND state='sent'",apptId);
         this.broadcast();
         await this.scheduleMP();
         return {sent:true,reconciled:true};
@@ -619,11 +680,20 @@ export class NuevaAgenda {
         if(recAfter.state==="sent"&&recAfter.messageId)finalMsgId=recAfter.messageId;
       }
       this.run("UPDATE booking_emails SET state='sent',sent_at=?,next_retry=0,message_id=?,ambiguous_since=0,last_error='',updated_at=? WHERE appointment=? AND state='sending'",doneAt,finalMsgId||mail.message_id||null,doneAt,apptId);
+      if(!google){
+        const id=finalMsgId||mail.message_id||"";
+        this.run("UPDATE booking_emails SET delivery_state=?,delivery_next_check=?,delivery_checks=0 WHERE appointment=? AND state='sent'",
+          id?"accepted":"review",id?doneAt+60000:0,apptId);
+      }
       this.broadcast();
       await this.scheduleMP();
       return {sent:true};
     }
     console.warn("santino-email",res.reason);
+    if(!google&&[401,403,429].includes(res.status)){
+      const pause=Math.max(res.retryAfterMs||0,res.status===429?60000:300000);
+      this.run("INSERT INTO email_provider_limits VALUES('brevo',?) ON CONFLICT(provider) DO UPDATE SET not_before=MAX(not_before,excluded.not_before)",doneAt+pause);
+    }
     if(google&&res.quota){
       // Provider quota resets on Google's schedule, not necessarily local midnight.
       // Cool down the whole provider and avoid consuming the retry budget on quota.
@@ -652,8 +722,9 @@ export class NuevaAgenda {
     const mpNext=this.row("SELECT MIN(next_check) AS n FROM mp_orders WHERE review=0 AND state IN ('creating','checkout','processing') AND next_check>0")?.n||0;
     const mpExpNext=this.row("SELECT MIN(t.expires) AS n FROM mp_orders m JOIN appointments t ON t.id=m.appointment WHERE m.review=0 AND m.state IN ('creating','checkout') AND m.exp_handled=0 AND t.status='pending' AND t.expires>0")?.n||0;
     const mailNext=this.row("SELECT MIN(next_retry) AS n FROM booking_emails WHERE next_retry>0 AND state IN ('queued','failed','sending','ambiguous')")?.n||0;
+    const deliveryNext=this.row("SELECT MIN(delivery_next_check) AS n FROM booking_emails WHERE provider='brevo' AND state='sent' AND delivery_next_check>0")?.n||0;
     const localExpNext=this.row("SELECT MIN(t.expires) AS n FROM appointments t WHERE t.status='pending' AND t.expires>0 AND NOT EXISTS (SELECT 1 FROM mp_orders m WHERE m.appointment=t.id AND m.state NOT IN ('cancelled','failed','expired'))")?.n||0;
-    const candidates=[mpNext,mpExpNext,mailNext,localExpNext].filter(n=>n>0);
+    const candidates=[mpNext,mpExpNext,mailNext,deliveryNext,localExpNext].filter(n=>n>0);
     const next=candidates.length?Math.min(...candidates):0;
     if(this.ctx.storage.setAlarm){
       if(next>0)await this.ctx.storage.setAlarm(Math.max(now+1000,next));
@@ -684,6 +755,7 @@ export class NuevaAgenda {
       if(fresh&&fresh.review===0&&fresh.next_check>0&&fresh.next_check<=now)this.run("UPDATE mp_orders SET next_check=? WHERE appointment=?",now+60000,m.appointment);
     }
     await mailTask;
+    await this.checkBrevoDeliveries();
     // Payment reconciliation may have enqueued new work while the first drain was ending.
     await this.kickMailQueue();
     await this.scheduleMP();
@@ -1211,12 +1283,19 @@ export class NuevaAgenda {
         const shiftsToday=who.role==="owner"?this.rows("SELECT * FROM attendance WHERE day IN (?,?) OR (started>0 AND ended=0)",today(),addDays(today(),-1)):this.rows("SELECT * FROM attendance WHERE (day IN (?,?) OR (started>0 AND ended=0)) AND barber=?",today(),addDays(today(),-1),who.id);
         const currentTurns=who.role==="owner"?this.rows(`SELECT * FROM appointments WHERE day=? AND ${LIVE_APPT} ORDER BY start`,today()):this.rows(`SELECT * FROM appointments WHERE day=? AND barber=? AND ${LIVE_APPT} ORDER BY start`,today(),who.id);
         // The client only receives explicitly authorized records. Never expose the internal retry key.
-        const ownerMail=who.role==="owner"?new Map(this.rows(`SELECT t.id,e.state,e.sent_at,e.next_retry,e.provider,e.last_error,e.recipient,(e.recipient<>'') AS has_recipient FROM appointments t JOIN booking_emails e ON e.appointment=t.id WHERE (t.day BETWEEN ? AND ? OR t.day=?) AND NOT EXISTS (SELECT 1 FROM mp_orders m WHERE m.appointment=t.id AND m.mode='test')`,from,to,today()).map(m=>[m.id,m])):null;
+        const ownerMail=who.role==="owner"?new Map(this.rows(`SELECT t.id,e.state,e.sent_at,e.next_retry,e.provider,e.last_error,e.delivery_state,e.delivery_checked_at,e.delivery_event_at,e.delivery_next_check,e.recipient,(e.recipient<>'') AS has_recipient FROM appointments t JOIN booking_emails e ON e.appointment=t.id WHERE (t.day BETWEEN ? AND ? OR t.day=?) AND NOT EXISTS (SELECT 1 FROM mp_orders m WHERE m.appointment=t.id AND m.mode='test')`,from,to,today()).map(m=>[m.id,m])):null;
         const clean=({request_key,request_choice,archived_at,...t})=>{const block=archiveBlock(t,this.mpInfo(t.id)),mail=ownerMail?ownerMail.get(t.id)||null:undefined;return {...t,...this.mpFields(t,who,mail),...(who.role==="owner"?{archived_at:block?0:archived_at,archive_block:block,mail_delivery:ownerMailDelivery(mail)}:{} )}};
+        const mailAlerts=who.role==="owner"?this.rows(`SELECT t.id,t.day,t.start,t.service_name,e.state,e.sent_at,e.next_retry,e.provider,e.last_error,e.delivery_state,e.delivery_event_at,e.delivery_checked_at,e.recipient,(e.recipient<>'') AS has_recipient
+          FROM booking_emails e JOIN appointments t ON t.id=e.appointment
+          WHERE t.status='booked' AND t.day>=? AND t.archived_at=0
+          AND NOT EXISTS (SELECT 1 FROM mp_orders m WHERE m.appointment=t.id AND m.mode='test')
+          AND (e.state IN ('permanent_error','ambiguous_halted') OR (e.state='failed' AND e.next_retry=0)
+            OR (e.state='sent' AND e.delivery_state IN ('bounced','blocked','invalid','spam','error','unsubscribed','review')))
+          ORDER BY t.day,t.start LIMIT 30`,today()).map(m=>({id:m.id,day:m.day,start:m.start,service_name:m.service_name,mail_delivery:ownerMailDelivery(m)})):[];
         const mpAlerts=who.role==="owner"?this.rows("SELECT m.appointment AS id,m.state,m.mode,m.amount,m.captured,m.order_id,m.provider_detail,t.day,t.start,t.service_name FROM mp_orders m JOIN appointments t ON t.id=m.appointment WHERE m.mode<>'test' AND (m.review=1 OR (t.status='expired' AND m.state IN ('creating','checkout','processing'))) ORDER BY m.created DESC LIMIT 30"):[];
         // Owner-only recent cash requests, independent of the agenda's date filter. No client identity in alert payload.
         const recentLocal=who.role==="owner"?this.rows("SELECT id,barber,day,start,service_name,price,status FROM appointments WHERE day>=? AND NOT EXISTS (SELECT 1 FROM mp_orders m WHERE m.appointment=appointments.id) AND (status='pending' OR (status='booked' AND request_key LIKE 'client:%' AND created>=?)) ORDER BY created DESC LIMIT 30",today(),Date.now()-86400000):[];
-        return json({session:who,barbers:bars,services,turns:turns.map(clean),attendance,shiftsToday,currentTurns:currentTurns.map(clean),mpAlerts,recentLocal,from,to,today:today(),updated:Date.now(),minute:minuteNow()});
+        return json({session:who,barbers:bars,services,turns:turns.map(clean),attendance,shiftsToday,currentTurns:currentTurns.map(clean),mpAlerts,mailAlerts,recentLocal,from,to,today:today(),updated:Date.now(),minute:minuteNow()});
       }
       if(path==="/api/book"&&req.method==="POST")return this.create(p,who,null,u.origin);
       if(path==="/api/staff"&&req.method==="POST"){
