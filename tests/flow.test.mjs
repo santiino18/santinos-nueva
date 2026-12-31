@@ -1767,3 +1767,20 @@ await test("Delivery: repair only recent never-attempted confirmed outbox rows",
  db.prepare("UPDATE booking_emails SET state='idle',attempts=1,sent_at=0,delivery_next_check=0 WHERE appointment=?").run(v.reference);
  await h.doObj.alarm();await h.ctx.flush();assert.equal(brevoPostCalls.length,1);
 });
+
+await test("New online bookings hold for eight minutes and send one confirmation after verified payment",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie),day=h.nextOpenDay(3);
+ const response=await h.call("client","/api/mp/start",{method:"POST",body:{barber,service:"corte",day,start:660,customer:"Fixture",phone:"3415550118",email:"eight-minutes@example.com",request_id:crypto.randomUUID()}});
+ assert.equal(response.status,201);const v=await response.json();
+ const appt=h.storage.db.prepare("SELECT created,expires,status FROM appointments WHERE id=?").get(v.reference);
+ assert.equal(appt.expires-appt.created,8*60000);assert.equal(appt.status,"pending");
+ const post=mpCalls.find(c=>c.method==="POST"&&c.path==="/v1/orders");
+ assert.equal(post.body.expiration_time,"PT8M");assert.equal(brevoPostCalls.length,0);
+ const oid=[...mpOrders.keys()][0],order=mpOrders.get(oid);
+ order.status="processed";order.status_detail="accredited";order.total_paid_amount="20000.00";
+ order.last_updated_date=new Date(Date.now()+1000).toISOString();
+ await h.sendMPWebhook(oid);await h.ctx.flush();
+ const status=await (await h.call("client","/api/mp/status",{method:"POST",body:{lookup:v.lookup}})).json();
+ assert.equal(status.booking,"booked");assert.equal(status.payment,"paid");
+ assert.equal(brevoPostCalls.length,1);assert.equal(brevoPostCalls[0].to[0].email,"eight-minutes@example.com");
+});
