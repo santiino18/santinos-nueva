@@ -155,6 +155,7 @@ export class NuevaAgenda {
     const mpColumns=this.rows("PRAGMA table_info(mp_orders)");
     if(!mpColumns.some(c=>c.name==="payer_email"))this.sql.exec("ALTER TABLE mp_orders ADD COLUMN payer_email TEXT NOT NULL DEFAULT ''");
     if(!mpColumns.some(c=>c.name==="exp_handled"))this.sql.exec("ALTER TABLE mp_orders ADD COLUMN exp_handled INTEGER NOT NULL DEFAULT 0");
+    if(!mpColumns.some(c=>c.name==="cash_switch"))this.sql.exec("ALTER TABLE mp_orders ADD COLUMN cash_switch INTEGER NOT NULL DEFAULT 0");
     if(!mpColumns.some(c=>c.name==="archive_verified_unpaid"))this.sql.exec("ALTER TABLE mp_orders ADD COLUMN archive_verified_unpaid INTEGER NOT NULL DEFAULT 0");
     // A payment that becomes uncertain after archival must immediately
     // restore visibility. The underlying audit/ledger remains untouched.
@@ -279,7 +280,7 @@ export class NuevaAgenda {
     return json({ok:true,reference:t.id,code:shortCode(t.id),lookup:mail?.view_token||mp?.lookup||null,status:t.status,expires:t.expires,service:t.service_name,price:t.price,min:t.duration,barber:b.name,day:t.day,start:t.start,customer:t.customer,address:"Av. Pellegrini 1648, Rosario",has_email:!!mail?.recipient,email_sent:mail?.state==="sent",email_state:mail?.state||"none",...local},status);
   }
   create(p,who,payment=null,reqOrigin=""){
-    const automatic=p.barber==="any"&&!who,choice=p.barber,s=catalog(p.service),client=txt(p.customer,70),tel=phone(p.phone);
+    const automatic=p.barber==="any"&&!who,choice=p.barber,s=catalog(p.service),client=txt(p.customer,70),tel=who?phone(p.phone):"";
     const rawEmail=p.email===undefined||p.email===null?"":String(p.email).trim();
     if(rawEmail&&(!emailOK(rawEmail)||!validBookingEmail(rawEmail)))return error("Ingresá un correo electrónico válido.");
     const cleanEmail=rawEmail?rawEmail.toLowerCase():"";
@@ -287,7 +288,7 @@ export class NuevaAgenda {
     if(!who&&!isTest&&!cleanEmail)return error("Ingresá un correo válido para recibir la confirmación del turno.");
     const storedEmail=isTest?"":cleanEmail;
     let b=automatic?null:this.staffInfo(choice);
-    if((!automatic&&!b)||!s||!client||!tel||!dateOK(p.day)||!int(p.start,0,1439))return error("Revisá cliente, teléfono, servicio y horario.");
+    if((!automatic&&!b)||!s||!client||(who&&!tel)||!dateOK(p.day)||!int(p.start,0,1439))return error("Revisá los datos del cliente, el servicio y el horario.");
     if(who?.role==="staff"&&who.id!==b?.id)return error("Acceso restringido.",403);
     if(p.request_id!==undefined&&!uuid(p.request_id))return error("Referencia de solicitud inválida.");
     const key=p.request_id?((payment?"client-mp":who?.role||"client")+":"+p.request_id):null;
@@ -357,6 +358,7 @@ export class NuevaAgenda {
     return !overlap;
   }
   mpView(m,t,showLink=false){
+    if(m.cash_switch&&!m.review&&!m.captured&&m.state==="cancelled")return this.localView(t,this.mailInfo(t.id));
     // No phone, email address, order token or private appointment data in this public reply.
     const mail=this.mailInfo(t.id);
     let state=m.state;
@@ -1029,6 +1031,33 @@ export class NuevaAgenda {
     if(["checkout","processing","creating"].includes(view.payment))return json({...view,cancel_denied:true});
     return json(view);
   }
+  async switchToCash(req,p){
+    if(typeof p.lookup!=="string"||!/^([a-f0-9]{64})$/.test(p.lookup))return error("Referencia inválida.");
+    const m=this.row("SELECT * FROM mp_orders WHERE lookup=?",p.lookup);
+    if(!m)return error("Reserva no encontrada.",404);
+    const t=this.row("SELECT * FROM appointments WHERE id=?",m.appointment);
+    if(m.cash_switch&&t)return json(this.mpView(m,t,true));
+    // Never convert an accredited, processing, expired, test or ambiguous payment.
+    if(!t||t.status!=="pending"||t.expires<=Date.now()||m.mode!=="live"||m.state!=="checkout"||!m.order_id||m.review||m.captured||t.paid)return error("No se puede cambiar el medio de pago en este estado. Consultá el estado del pago.",409);
+    const cancelled=await this.cancelMP(req,p);
+    if(!cancelled.ok)return cancelled;
+    const result=await cancelled.json();
+    if(result.payment!=="cancelled")return error("Mercado Pago todavía no confirmó la cancelación. No vuelvas a pagar.",409);
+    let switched=false;
+    this.ctx.storage.transactionSync(()=>{
+      const fresh=this.mpInfo(m.appointment),appt=this.row("SELECT * FROM appointments WHERE id=?",m.appointment);
+      if(fresh?.cash_switch){switched=true;return}
+      if(!fresh||!appt||fresh.state!=="cancelled"||!fresh.archive_verified_unpaid||fresh.review||fresh.captured||appt.paid||appt.status!=="cancelled"||!this.canConfirmAppointment(appt))return;
+      const now=Date.now();
+      this.run("UPDATE mp_orders SET cash_switch=1,checkout_url=NULL,next_check=0 WHERE appointment=?",appt.id);
+      this.run("UPDATE appointments SET status='booked',expires=0,version=version+1 WHERE id=?",appt.id);
+      this.run("UPDATE booking_emails SET state='queued',next_retry=?,updated_at=?,queued_at=? WHERE appointment=? AND recipient<>'' AND state='idle'",now,now,now,appt.id);
+      switched=true;
+    });
+    if(!switched)return error("El pago se canceló, pero no se pudo conservar el horario. Consultá la disponibilidad.",409);
+    this.dispatchInBackground(m.appointment);this.broadcast();
+    return json(this.mpView(this.mpInfo(m.appointment),this.row("SELECT * FROM appointments WHERE id=?",m.appointment),true));
+  }
   async bookingView(req,p){
     if(typeof p.lookup!=="string"||!/^([a-f0-9]{64})$/.test(p.lookup))return error("Referencia inválida.");
     if(!await this.permit(req,"booking-view",30,60000))return error("Esperá antes de consultar nuevamente.",429);
@@ -1239,6 +1268,7 @@ export class NuevaAgenda {
       if(path==="/api/login"&&req.method==="POST"){if(p.role!==site)return error("Este acceso pertenece a otro sitio.",403);return await this.signIn(req,p)}
       if(path==="/api/mp/start"&&site==="client")return await this.startMP(req,p);
       if(path==="/api/mp/status"&&site==="client")return await this.statusMP(req,p);
+      if(path==="/api/mp/switch-cash"&&req.method==="POST"&&site==="client")return await this.switchToCash(req,p);
       if(path==="/api/mp/cancel"&&site==="client")return await this.cancelMP(req,p);
       if(path==="/api/booking"&&site==="client")return await this.bookingView(req,p);
       if(path==="/api/request"&&req.method==="POST"){if(!await this.permit(req,"client",8,900000))return error("Demasiadas solicitudes. Esperá unos minutos.",429);return this.create(p,null,null,u.origin)}
