@@ -41,6 +41,7 @@ export function ownerArchivePage(html){
   // Keep terminal online orders out of the operational agenda, without
   // deleting financial history or suppressing reconciliation alerts.
   swap('<p class="muted" id="turn-count">', '<details id="payment-history" class="card" hidden><summary id="payment-history-title">Historial de pagos para revisar</summary><p class="muted">Registros cancelados o vencidos. Se conservan para verificar cobros; no ocupan la agenda.</p><div id="payment-history-list" class="stack"></div></details><p class="muted" id="turn-count">');
+  swap('turns.filter(t=>!isOwner||Boolean(t.archived_at)===$("archive-view").checked).length', 'turns.filter(t=>!isPaymentHistory(t)&&(!isOwner||Boolean(t.archived_at)===$("archive-view").checked)).length');
   swap('const shown=turns.filter(t=>', `const isPaymentHistory=t=>isOwner&&!t.archived_at&&!!t.mp_state&&["expired","cancelled"].includes(t.status);
  const paymentHistory=isOwner&&!$("archive-view").checked?turns.filter(isPaymentHistory):[];
  show("payment-history",paymentHistory.length>0);
