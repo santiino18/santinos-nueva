@@ -45,7 +45,7 @@ test('blocked local storage preserves working OS detection and manual choice',()
 
 test('light theme uses a neutral pearl-gray surface hierarchy while preserving branding',()=>{
  const style=page.match(/<style id="santino-theme-style">([\s\S]*?)<\/style>/)[1];
- for(const [name,value] of Object.entries({bg:'#d9dddf',outer:'#cdd2d4',card:'#e5e8ea',field:'#dfe3e5',line:'#b7bfc2',lime:'#466500',selected:'#eaf5d1'})) assert.ok(style.includes('--'+name+':'+value),name);
+ for(const [name,value] of Object.entries({bg:'#d9dddf',outer:'#cdd2d4',card:'#e5e8ea',field:'#dfe3e5',line:'#b7bfc2',lime:'#365600',selected:'#eaf5d1'})) assert.ok(style.includes('--'+name+':'+value),name);
  assert.match(style,/\.btn\.primary\{background:#c8ff3d/);
  assert.match(style,/background:#d3d8da/);
  assert.match(style,/border-color:#c3cace/);
@@ -59,4 +59,15 @@ test('first visit defaults to light even when the device uses dark mode',()=>{
  h.system(false);assert.equal(h.root['data-santino-theme'],'light');
  h.change('dark');assert.equal(h.root['data-santino-theme'],'dark');
  h.change('auto');assert.equal(h.root['data-santino-theme'],'dark');
+});
+
+test('critical light text and action colors meet contrast targets',()=>{
+ const css=page.match(/<style id="santino-theme-style">([\s\S]*?)<\/style>/)[1];
+ const luminance=hex=>{let v=[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)/255).map(c=>c<=0.04045?c/12.92:((c+0.055)/1.055)**2.4);return 0.2126*v[0]+0.7152*v[1]+0.0722*v[2]};
+ const ratio=(a,b)=>{let [x,y]=[luminance(a),luminance(b)].sort((a,b)=>a-b);return (y+0.05)/(x+0.05)};
+ for(const bg of ['#d9dddf','#e5e8ea','#dfe3e5','#eaf5d1'])assert.ok(ratio('#365600',bg)>=4.5);
+ assert.ok(ratio('#111111','#b5e928')>=4.5);
+ assert.ok(ratio('#687277','#d9dddf')>=3);
+ assert.ok(css.includes('#234b91'));
+ assert.ok(css.includes('2px solid #111'));
 });
