@@ -3,7 +3,6 @@ import {getBrevoDelivery,nextDeliveryCheck,terminalDelivery} from "./mail-delive
 import {ownerThemeUI} from "./owner-theme.js";
 import {ownerMailDelivery,ownerMailPage} from "./owner-mail-status.js";
 import {archiveBlock,ownerArchivePage,verifiedUnpaidOrder} from "./owner-archive.js";
-import {ACTIVE_BOOKING_LIMIT,bookingPhoneKeys,sameBookingPhone} from "./booking-limit.js";
 import {selectedEmailProvider,googleMailConfig,googleMailSecretOK,googleMailURL,sendGoogleAppsScriptEmail,GOOGLE_PROVIDER,GOOGLE_DAILY_LIMIT,GOOGLE_ROLLING_MS,GOOGLE_BACKLOG_MS,GOOGLE_AMBIGUOUS_MS,GOOGLE_QUOTA_BACKOFF_MS} from "./google-mail.js";
 import {closureReason,closuresBetween} from "./closures.js";
 import ownerHTML from "./dueno-horarios.html";
@@ -313,16 +312,7 @@ export class NuevaAgenda {
     const emailState=storedEmail?(status==="booked"?"queued":"idle"):"none";
     const inserted=this.ctx.storage.transactionSync(()=>{
       this.expire();
-      // This check and the insert run in the same synchronous SQLite transaction.
-      // Include unpaid online holds until expire() safely releases them. Never
-      // count tests, past visits, or already completed/cancelled appointments.
-      if(!who&&!isTest){
-        const day=today(),minute=minuteNow(),keys=bookingPhoneKeys(tel);
-        let count=0;
-        for(const t of this.rows(`SELECT phone FROM appointments WHERE status IN ('pending','booked') AND day>=? AND (day>? OR start+duration>?) AND ${LIVE_APPT}`,day,day,minute)){
-          if(sameBookingPhone(keys,t.phone)&&++count>=ACTIVE_BOOKING_LIMIT)return "booking_limit";
-        }
-      }
+      // No per-phone quota. Availability and insertion remain atomic.
       if(automatic)b=this.pickAvailable(s.id,p.day,p.start);
       else b=this.staffInfo(choice);
       if(!b?.active||!this.slots(b.id,s.id,p.day).includes(p.start))return false;
@@ -333,7 +323,6 @@ export class NuevaAgenda {
       }
       return added;
     });
-    if(inserted==="booking_limit")return json({error:"Llegaste al límite de 3 turnos activos por teléfono. Cuando finalice o canceles uno, podrás reservar otro. Si necesitás ayuda, contactanos por WhatsApp.",code:"booking_limit"},409);
     if(!inserted)return error("El horario ya no está disponible. Elegí otro.",409);
     if(emailState==="queued")this.dispatchInBackground(id);
     this.broadcast();return this.bookingReply(this.row("SELECT * FROM appointments WHERE id=?",id),b,201);
@@ -393,7 +382,7 @@ export class NuevaAgenda {
     if(!await this.permit(req,"mp-start",5,900000))return error("Demasiadas solicitudes de pago. Probá en unos minutos.",429);
     const email=p.email.trim().toLowerCase(),emailHash=await hash(email),origin=new URL(req.url).origin;
     const created=await this.create(p,null,{emailHash,mode:cfg.mode,origin,lookup:token(),payerEmail:email},origin).json();
-    if(!created.ok)return created.code==="booking_limit"?json({error:created.error,code:created.code},409):created.closure?json({error:created.error,closure:created.closure},409):error(created.error||"No se pudo reservar ese turno.",409);
+    if(!created.ok)return created.closure?json({error:created.error,closure:created.closure},409):error(created.error||"No se pudo reservar ese turno.",409);
     const t=this.row("SELECT * FROM appointments WHERE id=?",created.reference),m=this.mpInfo(t.id);
     if(!m||m.email_hash!==emailHash||m.mode!==cfg.mode||m.origin!==origin)return error("La solicitud de pago no coincide.",409);
     if(m.order_id||m.state!=="creating")return json(this.mpView(m,t,true),200);
