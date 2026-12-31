@@ -38,5 +38,16 @@ export function ownerArchivePage(html){
   swap('await mutate("/api/mp/check",{id:check.dataset.mpCheck});return','await mutate("/api/mp/check",{id:check.dataset.mpCheck});$("app-message").focus();return');
   swap('$("turn-status").onchange=render;', '$("turn-status").onchange=render;$("archive-view").onchange=render;');
   swap('$("turn-list").onclick=async e=>{const check=', `$("turn-list").onclick=async e=>{const archive=e.target.closest("[data-archive]");if(isOwner&&archive&&!busy){if(archive.dataset.archive==="archive"&&!confirm("¿Archivar este turno de la agenda? Se conservará el registro y podrás restaurarlo."))return;await mutate("/api/appointment",{id:archive.dataset.id,version:Number(archive.dataset.version),action:archive.dataset.archive});$("app-message").focus();return}const check=`);
+  // Keep terminal online orders out of the operational agenda, without
+  // deleting financial history or suppressing reconciliation alerts.
+  swap('<p class="muted" id="turn-count">', '<details id="payment-history" class="card" hidden><summary id="payment-history-title">Historial de pagos para revisar</summary><p class="muted">Registros cancelados o vencidos. Se conservan para verificar cobros; no ocupan la agenda.</p><div id="payment-history-list" class="stack"></div></details><p class="muted" id="turn-count">');
+  swap('const shown=turns.filter(t=>', `const isPaymentHistory=t=>isOwner&&!t.archived_at&&!!t.mp_state&&["expired","cancelled"].includes(t.status);
+ const paymentHistory=isOwner&&!$("archive-view").checked?turns.filter(isPaymentHistory):[];
+ show("payment-history",paymentHistory.length>0);
+ $("payment-history-title").textContent="Historial de pagos para revisar ("+paymentHistory.length+")";
+ renderHTML("payment-history-list",paymentHistory.map(t=>'<article class="slot"><div><p class="muted">'+E(t.day.split("-").reverse().join("/"))+' · '+time(t.start)+' hs</p><h3>'+E(t.service_name)+'</h3><p class="muted">'+E(t.code||"")+' · '+E(t.status==="expired"?"Vencido":"Cancelado")+'</p><button type="button" class="btn small" data-history-mp-check="'+E(t.id)+'">Verificar pago</button></div></article>').join(""));
+ const shown=turns.filter(t=>!isPaymentHistory(t)&&`);
+  swap('$("turn-list").onclick=async e=>', `$("payment-history-list").onclick=async e=>{const b=e.target.closest("[data-history-mp-check]");if(isOwner&&b&&!busy){await mutate("/api/mp/check",{id:b.dataset.historyMpCheck});$("app-message").focus()}};
+ $("turn-list").onclick=async e=>`);
   return html;
 }
