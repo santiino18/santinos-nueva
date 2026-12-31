@@ -11,7 +11,7 @@ const page=await (await worker.fetch(new Request(origin+'/dueno'),env)).text();
 const script=page.match(/<script id="santino-theme-js">([\s\S]*?)<\/script>/)[1];
 function harness({systemLight=false,saved='auto',blocked=false}={}){
  const docListeners={},winListeners={},mediaListeners={},selectListeners={},stored=new Map();
- if(saved)stored.set('santino-client-theme-v1',saved);
+ if(saved)stored.set('santino-owner-theme-v2',saved);
  const root={setAttribute:(k,v)=>root[k]=v},meta={setAttribute:(k,v)=>meta[k]=v};
  const select={value:'',addEventListener:(k,fn)=>selectListeners[k]=fn};
  let ready=false;
@@ -20,7 +20,7 @@ function harness({systemLight=false,saved='auto',blocked=false}={}){
  const window={matchMedia:()=>media,addEventListener:(k,fn)=>winListeners[k]=fn};
  const localStorage={getItem:k=>{if(blocked)throw Error('denied');return stored.get(k)},setItem:(k,v)=>{if(blocked)throw Error('denied');stored.set(k,v)}};
  vm.runInNewContext(script,{document,window,localStorage});ready=true;docListeners.DOMContentLoaded();
- return {root,meta,select,stored,change:v=>{select.value=v;selectListeners.change()},system:v=>{media.matches=v;mediaListeners.change()},storage:v=>winListeners.storage({key:'santino-client-theme-v1',newValue:v})};
+ return {root,meta,select,stored,change:v=>{select.value=v;selectListeners.change()},system:v=>{media.matches=v;mediaListeners.change()},storage:v=>winListeners.storage({key:'santino-owner-theme-v2',newValue:v})};
 }
 test('actual owner entry includes exactly one theme, with the control visible before login/session hidden blocks',async()=>{
  for(const id of ['santino-theme-style','santino-theme-js','santino-theme-select','sessionbar','login','login-form','app','owner-review-box','archive-view','turn-list','local-alerts','mp-alerts'])assert.equal(page.split('id="'+id+'"').length,2,id);
@@ -34,7 +34,7 @@ test('automatic preference follows system and explicit selections persist withou
  const h=harness({systemLight:true});
  assert.equal(h.root['data-santino-theme'],'light');assert.equal(h.meta.content,'#f4f5f5');assert.equal(h.select.value,'auto');
  h.system(false);assert.equal(h.root['data-santino-theme'],'dark');
- h.change('light');h.system(false);assert.equal(h.root['data-santino-theme'],'light');assert.equal(h.stored.get('santino-client-theme-v1'),'light');
+ h.change('light');h.system(false);assert.equal(h.root['data-santino-theme'],'light');assert.equal(h.stored.get('santino-owner-theme-v2'),'light');
  h.change('dark');h.system(true);assert.equal(h.root['data-santino-theme'],'dark');
  h.storage('auto');assert.equal(h.root['data-santino-theme'],'light');assert.equal(h.select.value,'auto');
  const next=harness({saved:'dark',systemLight:true});assert.equal(next.root['data-santino-theme'],'dark');
@@ -50,4 +50,13 @@ test('light theme uses a neutral pearl-gray surface hierarchy while preserving b
  assert.match(style,/background:#e7eaeb/);
  assert.match(style,/border-color:#d7dcdd/);
  assert.equal(harness({saved:'dark',systemLight:true}).meta.content,'#100c09');
+});
+
+test('first visit defaults to light even when the device uses dark mode',()=>{
+ const h=harness({saved:null,systemLight:false});
+ assert.equal(h.root['data-santino-theme'],'light');
+ assert.equal(h.select.value,'light');
+ h.system(false);assert.equal(h.root['data-santino-theme'],'light');
+ h.change('dark');assert.equal(h.root['data-santino-theme'],'dark');
+ h.change('auto');assert.equal(h.root['data-santino-theme'],'dark');
 });
