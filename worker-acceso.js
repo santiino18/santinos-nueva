@@ -10,7 +10,7 @@ import ownerHTML from "./dueno-horarios.html";
 import ownerReviewsHTML from "./owner-reviews.html";
 import {eligibleReviewAppointment,reviewRequest} from "./reviews.js";
 export {SantinoReviews} from "./reviews.js";
-import {mpConfig,mpModeId,emailOK,orderIdOK,checkoutURL,orderBody,mpFetch,validWebhook,verifiedOrder,providerPaid,amountCents,shortCode,inspectOrderPayments,searchOrderByReference} from "./mp-prueba.js";
+import {MP_PAYMENT_MINUTES,mpConfig,mpModeId,emailOK,orderIdOK,checkoutURL,orderBody,mpFetch,validWebhook,verifiedOrder,providerPaid,amountCents,shortCode,inspectOrderPayments,searchOrderByReference} from "./mp-prueba.js";
 import {DEFAULT_CLIENT_ORIGIN,brevoConfig,safeHttpsOrigin,calendarData,buildConfirmationEmail,sendBrevoEmail,confirmationSubject,BREVO_IDEMPOTENCY_WINDOW_MS,reconcileBrevoEmail} from "./email.js";
 import {insight,canTopic,serviceProfile} from "./insights.js";
 import {serve,allowedRoute,scopeHeader} from "./routing.js";
@@ -115,7 +115,7 @@ async function derive(pass,salt){
  return salt+":"+hex(input);
 }
 async function proof(secret,raw){const key=await crypto.subtle.importKey("raw",enc.encode(secret),{name:"HMAC",hash:"SHA-256"},false,["sign"]);return hex(await crypto.subtle.sign("HMAC",key,enc.encode("santino-nueva:"+raw)))}
-const ownerPage=ownerThemeUI(ownerMailPage(ownerArchivePage(ownerHTML.replace(
+const ownerPage=ownerThemeUI(ownerMailPage(ownerArchivePage(ownerHTML.replace("Vence a los 20 minutos.","Vence al finalizar el plazo indicado.").replace(
     'if(isOwner&&t.status==="done")return locked||paid||["refunded","charged_back"].includes(t.mp_state)?check:action(t.paid?"Editar cobro":"Registrar cobro",t.id,"paid",t.version,"shine");',
     'if(isOwner&&t.status==="done")return (locked||paid||["refunded","charged_back"].includes(t.mp_state)?check:action(t.paid?"Editar cobro":"Registrar cobro",t.id,"paid",t.version,"shine"))+(t.mp_mode!=="test"?\'<button type="button" class="btn small" data-review-link="\'+E(t.id)+\'">Enlace de opinión</button>\':"");'
   ).replace('</section><footer class="barfooter">',ownerReviewsHTML+'</section><footer class="barfooter">')
@@ -307,7 +307,7 @@ export class NuevaAgenda {
     // Online Mercado Pago still requires verified accreditation. Cash/pay-at-shop
     // reservations are confirmed at creation (not marked paid); owner and barber
     // manual bookings preserve their existing confirmed behavior.
-    const id=crypto.randomUUID(),status=who||!payment?"booked":"pending",now=Date.now(),expires=status==="booked"?0:now+25*60000;
+    const id=crypto.randomUUID(),status=who||!payment?"booked":"pending",now=Date.now(),expires=status==="booked"?0:now+MP_PAYMENT_MINUTES*60000;
     const lookupToken=payment?.lookup||token();
     const clientOrigin=this.resolveClientOrigin(reqOrigin,payment?.origin,who);
     const emailState=storedEmail?(status==="booked"?"queued":"idle"):"none";
@@ -942,7 +942,7 @@ export class NuevaAgenda {
         if(["paid","test_paid"].includes(current.state)){state="review";review=1}
         else{
           if(current.state!=="review")review=0;
-          const isExpired=!opts.userCancelled&&(status==="expired"||!!opts.expiredCheck||(now-current.created>=19*60000&&current.provider_detail!=="user_cancelled"));
+          const isExpired=!opts.userCancelled&&(status==="expired"||!!opts.expiredCheck||(appt.expires>0&&now>=appt.expires&&current.provider_detail!=="user_cancelled"));
           if(isExpired){state="expired";detailOverride=status==="expired"?"expired":"order_expired";this.run("UPDATE appointments SET status='expired',expires=0,version=version+1 WHERE id=? AND status='pending'",t.id)}
           else{state="cancelled";detailOverride="user_cancelled";this.run("UPDATE appointments SET status='cancelled',expires=0,version=version+1 WHERE id=? AND status='pending'",t.id)}
         }
