@@ -1,3 +1,4 @@
+import {MP_PAYMENT_MINUTES} from "./mp-prueba.js";
 // Mercado Pago Checkout Pro via Orders API. No browser keys or card collection.
 // Only the seller's Worker receives credentials. All monetary decisions use authenticated API reads.
 const encoder=new TextEncoder();
@@ -31,7 +32,7 @@ export function orderBody(t,m,email,origin){
  const makeReturn=tag=>{const u=new URL("/",origin);u.searchParams.set("payment",m.lookup);u.searchParams.set("mp_return",tag);return u.href};
  const amount=Number(t.price).toFixed(2);
  return {type:"online",processing_mode:"manual",capture_mode:"automatic",total_amount:amount,external_reference:"santino_"+t.id,
-  expiration_time:"PT20M",description:"Turno en Santino’s",payer:{email},items:[{title:t.service_name,quantity:1,unit_price:amount}],
+  expiration_time:`PT${MP_PAYMENT_MINUTES}M`,description:"Turno en Santino’s",payer:{email},items:[{title:t.service_name,quantity:1,unit_price:amount}],
   config:{statement_descriptor:"SANTINOS",online:{success_url:makeReturn("success"),failure_url:makeReturn("failure"),pending_url:makeReturn("pending"),auto_return:"all"},payment_method:{max_installments:1,not_allowed_types:["ticket","atm"]}}};
 }
 export async function mpFetch(config,path,{method="GET",body,key}={}){
