@@ -7,7 +7,7 @@ const themeStyle=`<style id="santino-theme-style">
 #santino-theme-select{color:inherit;background:transparent;border:0;font:600 .94rem/1.35 var(--sans);min-height:36px;max-width:100%;cursor:pointer}
 #santino-theme-select:focus-visible{outline:2px solid var(--lime);outline-offset:2px;border-radius:6px}
 #santino-theme-select option{background:var(--card);color:var(--white)}
-html[data-santino-theme="light"]{color-scheme:light;--bg:#d9dddf;--outer:#cdd2d4;--card:#e5e8ea;--field:#dfe3e5;--selected:#eaf5d1;--line:#b7bfc2;--lime:#466500;--white:#182013;--muted:#4d5658}
+html[data-santino-theme="light"]{color-scheme:light;--bg:#d9dddf;--outer:#cdd2d4;--card:#e5e8ea;--field:#dfe3e5;--selected:#eaf5d1;--line:#b7bfc2;--lime:#365600;--white:#182013;--muted:#4d5658}
 html[data-santino-theme="light"] .shell{box-shadow:0 0 50px #18201315}
 /* Match the customer panel's light photographic fade and dark readable headings. */
 html[data-santino-theme="light"] .hero{color:#182013}
@@ -22,7 +22,7 @@ html[data-santino-theme="light"] :is(.tab[aria-pressed="true"],.btn.active){back
 html[data-santino-theme="light"] .btn.primary{background:#c8ff3d;color:#141a09;border-color:#8eba23}
 html[data-santino-theme="light"] .btn.danger{color:#8b241a;border-color:#cf9a90;background:#fce7e3}
 html[data-santino-theme="light"] :is(.control input,.control select){color:#182013;background:#dfe3e5;border-color:#b7bfc2}
-html[data-santino-theme="light"] input::placeholder{color:#586164}
+html[data-santino-theme="light"] input::placeholder{color:#465055}
 html[data-santino-theme="light"] :is(.control input,.control select):focus{border-color:#668b16;box-shadow:0 0 0 3px #668b161c}
 html[data-santino-theme="light"] .control input[type=date]::-webkit-calendar-picker-indicator{filter:none}
 html[data-santino-theme="light"] :is(.avatar,.photo-preview){background:#eaf5d1;border-color:#9cb76f;color:#365600}
@@ -60,7 +60,7 @@ html[data-santino-theme="light"] .sai-clear{background:transparent;color:#365600
 html[data-santino-theme="light"] .sai-msg{background:#dfe3e5;border-color:#c3cace;color:#182013}
 html[data-santino-theme="light"] .sai-msg.mine{background:#eaf5d1;border-color:#b1c88e}
 html[data-santino-theme="light"] :is(.sai-input,.sai-search,.sai-field input,.sai-field select){background:#dfe3e5;color:#182013;border-color:#b7bfc2}
-html[data-santino-theme="light"] .sai-input::placeholder{color:#586164}
+html[data-santino-theme="light"] .sai-input::placeholder{color:#465055}
 html[data-santino-theme="light"] :is(.sai-send,.sai-cat[aria-pressed=true]){background:#c8ff3d;color:#141a09;border-color:#8eba23}
 html[data-santino-theme="light"] :is(.sai-library,.sai-params,.sai-facts){background:#dfe3e5;color:#182013;border-color:#b7bfc2}
 html[data-santino-theme="light"] :is(.sai-library-toggle,.sai-library-toggle span,.sai-tool small,.sai-params p,.sai-msg-actions button[aria-pressed=true],.sai-facts summary,.sai-factrow b,.sai-model-badge,.sai-copy-status){color:#365600}
@@ -76,6 +76,13 @@ html[data-santino-theme="light"] #owner-review-box article{border-color:#c3cace}
 html[data-santino-theme="light"] :is(.btn:not(.primary,.danger,.active):hover:not(:disabled),.tab:not([aria-pressed="true"]):hover,.chip-btn:hover,.metric:not(.wide):hover,.slot:hover,.staff-card:hover){background:#d3d8da;border-color:#aab3b5;filter:none}
 html[data-santino-theme="light"] :is(.btn.primary:hover:not(:disabled),.tab[aria-pressed="true"]:hover,.btn.active:hover:not(:disabled)){filter:none}
 }
+
+/* Keep primary actions distinct from the surface in both themes. */
+.btn.primary{border:2px solid #111;box-shadow:none}
+html[data-santino-theme="light"] .btn.primary{border-color:#111}
+html[data-santino-theme="light"] :is(.control input,.control select,.tab,.btn:not(.primary,.danger),.chip-btn){border-color:#687277}
+html[data-santino-theme="light"] :is(.tab[aria-pressed="true"],.btn.active){border-color:#365600}
+html[data-santino-theme="light"] :is(button,a,input,select,textarea):focus-visible{outline:2px solid #234b91;outline-offset:3px}
 </style>`;
 const themeScript=`<script id="santino-theme-js">
 (()=> {
