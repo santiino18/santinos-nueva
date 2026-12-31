@@ -90,6 +90,7 @@ async function until(test){const end=Date.now()+3000;while(!test()){if(Date.now(
 
 const brevoPostCalls = [];
 const brevoDelivered = [];
+let brevoEventRows=[],brevoEventStatus=200,brevoEventCalls=0;
 const brevoIdemMap = new Map(); // idempotencyKey -> acceptedAt
 let brevoSearchCalls = 0;
 let brevoStatus = 201;
@@ -206,6 +207,12 @@ globalThis.fetch = async (url, init = {}) => {
       return new Response(JSON.stringify(o), { status: 200 });
     }
     throw new Error("Unexpected MP call: " + method + " " + path);
+  }
+  if(u.startsWith("https://api.brevo.com/v3/smtp/statistics/events?")){
+    brevoEventCalls++;
+    assert.equal(init.headers["api-key"],BREVO_KEY);assert.equal(init.redirect,"error");
+    if(brevoEventStatus!==200)return new Response("{}",{status:brevoEventStatus,headers:{"retry-after":"120"}});
+    return Response.json({events:brevoEventRows});
   }
   if (u === "https://api.brevo.com/v3/smtp/email") {
     const body = JSON.parse(init.body);
@@ -376,6 +383,7 @@ async function test(name, fn) {
   brevoDelivered.length = 0;
   brevoIdemMap.clear();
   brevoSearchCalls = 0;
+  brevoEventRows=[];brevoEventStatus=200;brevoEventCalls=0;
   mpModeSim = "live";
   mpForceNetworkError = false;
   mpDropCreateResponseAfterAccept = false;
@@ -929,15 +937,16 @@ await test("Regression: legacy local pending expires normally, sends email only 
 
   const expReq = await (await h.call("client", "/api/request", {
     method: "POST",
-    body: { barber: barberId, service: "corte", day, start: 600, customer: "Local Exp", phone: "3415550117", request_id: crypto.randomUUID() }
+    body: { barber: barberId, service: "corte", day, start: 600, customer: "Local Exp", phone: "3415550117", email:"local-exp@example.invalid", request_id: crypto.randomUUID() }
   })).json();
   h.storage.db.prepare("UPDATE appointments SET status='pending',expires=? WHERE id=?").run(Date.now() - 1000, expReq.reference);
   assert.equal(h.doObj.expire(), 1, "Local pending request without MP order must expire normally");
 
   const req = await (await h.call("client", "/api/request", {
     method: "POST",
-    body: { barber: barberId, service: "taper", day, start: 660, customer: "Local Ok", phone: "3415550118", request_id: crypto.randomUUID() }
+    body: { barber: barberId, service: "taper", day, start: 660, customer: "Local Ok", phone: "3415550118", email:"local-ok@example.invalid", request_id: crypto.randomUUID() }
   })).json();
+  brevoDelivered.length=0;brevoPostCalls.length=0;brevoIdemMap.clear();
   h.storage.db.prepare("UPDATE appointments SET status='pending',expires=? WHERE id=?").run(Date.now()+600000,req.reference);
   h.storage.db.prepare("UPDATE booking_emails SET recipient=?,state='idle',next_retry=0,queued_at=0 WHERE appointment=?").run("lo@example.com",req.reference);
   await h.doObj.alarm();await h.ctx.flush();
@@ -1240,7 +1249,7 @@ await test("Concurrency: identical payment polling does not launch another slow 
 await test("Concurrency: 100 simultaneous local requests to two available barbers retain only 2 non-overlapping slots",async()=>{
  const h=createHarness(),cookie=await h.ownerCookie();await h.seedBarber(cookie,"Uno");await h.seedBarber(cookie,"Dos");
  const day=h.nextOpenDay(3),started=Date.now();
- const all=await Promise.all(Array.from({length:100},(_,i)=>h.call("client","/api/request",{method:"POST",ip:"198.51.100."+(i+1),body:{barber:"any",service:"corte",day,start:600,customer:"Fixture",phone:"3410000000",request_id:crypto.randomUUID()}})));
+ const all=await Promise.all(Array.from({length:100},(_,i)=>h.call("client","/api/request",{method:"POST",ip:"198.51.100."+(i+1),body:{barber:"any",service:"corte",day,start:600,customer:"Fixture",phone:"3410000000",email:"load@example.invalid",request_id:crypto.randomUUID()}})));
  assert.equal(all.filter(r=>r.status===201).length,2);assert.equal(all.filter(r=>r.status===409).length,98);
  assert.equal(h.storage.db.prepare("SELECT COUNT(DISTINCT barber) n FROM appointments WHERE day=? AND start=600 AND status='booked'").get(day).n,2);
  assert.equal(mpCalls.length,0);console.log("  100 competing local bookings:",Date.now()-started,"ms (SQLite/mock)");
@@ -1305,7 +1314,7 @@ await test("Closures: public range, slots (specific/any), and booking for client
 await test("Closures: existing pending appointment stays in place, idempotent retrieval and confirmation allowed",async()=>{
  const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie),day=h.nextOpenDay(3);
  const pub=await (await h.call("client","/api/public")).json(),closed=pub.closures.find(x=>x.day>pub.today).day;
- const request={barber,service:"corte",day,start:600,customer:"Fixture",phone:"3410000000",request_id:crypto.randomUUID()};
+ const request={barber,service:"corte",day,start:600,customer:"Fixture",phone:"3410000000",email:"closure@example.invalid",request_id:crypto.randomUUID()};
  const pending=await h.call("client","/api/request",{method:"POST",body:request});assert.equal(pending.status,201);
  const {reference,lookup}=await pending.json();
  // Local synthetic fixture representing a reservation stored before the closure rule.
@@ -1502,7 +1511,7 @@ await test("Booking quota: four concurrent mixed cash/MP requests for equivalent
 
 await test("Booking quota: existing bookings, cash cancellation, expiry, completed and past slots; manual override",async()=>{
  const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie),day=h.nextOpenDay(3);
- const base={barber,service:"corte",day,customer:"Fixture",phone:"3415550123"};
+ const base={barber,service:"corte",day,customer:"Fixture",phone:"3415550123",email:"quota@example.invalid"};
  let seq=0;const send=(start,extra={})=>h.call("client","/api/request",{method:"POST",ip:"198.51.100."+String(100+seq++),body:{...base,start,request_id:crypto.randomUUID(),...extra}});
  const first=await (await send(600)).json();
  const second=await (await send(660)).json();
@@ -1548,7 +1557,7 @@ await test("Booking quota: pending live hold consumes quota; sandbox orders do n
 
 await test("Booking quota: a visit still underway today counts until its scheduled end",async()=>{
  const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie),day=h.nextOpenDay(3);
- const base={barber,service:"corte",day,customer:"Fixture",phone:"3415550125"};
+ const base={barber,service:"corte",day,customer:"Fixture",phone:"3415550125",email:"quota2@example.invalid"};
  const send=(start,ip)=>h.call("client","/api/request",{method:"POST",ip,body:{...base,start,request_id:crypto.randomUUID()}});
  const first=await (await send(600,"198.51.100.80")).json();
  assert.equal((await send(660,"198.51.100.81")).status,201);
@@ -1563,7 +1572,7 @@ await test("Booking quota: a visit still underway today counts until its schedul
 
 await test("Owner archive: only terminal unpaid rows, reversible, records & totals stay, staff denied",async()=>{
  const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie),day=h.nextOpenDay(3);
- const body={barber,service:"corte",day,start:600,customer:"Archive fixture",phone:"3415550126",request_id:crypto.randomUUID()};
+ const body={barber,service:"corte",day,start:600,customer:"Archive fixture",phone:"3415550126",email:"archive2@example.invalid",request_id:crypto.randomUUID()};
  const v=await (await h.call("client","/api/request",{method:"POST",body})).json();
  const db=h.storage.db;
  const version=()=>db.prepare("SELECT version FROM appointments WHERE id=?").get(v.reference).version;
@@ -1698,4 +1707,63 @@ await test("Email rollout: ambiguous Brevo legacy subject reconciles without ano
  Object.assign(h.env,{BREVO_API_KEY:BREVO_KEY,BREVO_SENDER_EMAIL:BREVO_SENDER});await h.doObj.alarm();await h.ctx.flush();
  assert.equal(mailRow(h,v.reference).state,"sent");assert.equal(mailRow(h,v.reference).template_version,1);
  assert.equal(brevoPostCalls.length,0);assert.equal(brevoDelivered.length,1);
+});
+
+await test("Delivery: missing customer email is rejected before creating a booking",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie);
+ const r=await h.call("client","/api/request",{method:"POST",body:{barber,service:"corte",day:h.nextOpenDay(3),start:600,customer:"Fixture",phone:"3410000000",request_id:crypto.randomUUID()}});
+ assert.equal(r.status,400);assert.equal(h.storage.db.prepare("SELECT COUNT(*) n FROM appointments").get().n,0);assert.equal(brevoPostCalls.length,0);
+});
+await test("Delivery: retry cannot silently change the recipient",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie);
+ const body={barber,service:"corte",day:h.nextOpenDay(3),start:600,customer:"Fixture",phone:"3410000000",email:"one@example.invalid",request_id:crypto.randomUUID()};
+ const a=await h.call("client","/api/request",{method:"POST",body});assert.equal(a.status,201);
+ const b=await h.call("client","/api/request",{method:"POST",body:{...body,email:"two@example.invalid"}});assert.equal(b.status,409);assert.equal(brevoPostCalls.length,1);
+});
+await test("Delivery: acceptance is checked without resending, visible only to owner",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie);
+ const v=await googleBook(h,cookie,barber,600,"delivery@example.invalid"),m=mailRow(h,v.reference);
+ assert.equal(m.delivery_state,"accepted");assert(m.delivery_next_check>0);
+ brevoEventRows=[{messageId:m.message_id,email:"delivery@example.invalid",event:"delivered",date:new Date().toISOString()}];
+ h.storage.db.prepare("UPDATE booking_emails SET delivery_next_check=? WHERE appointment=?").run(Date.now()-1,v.reference);
+ await h.doObj.alarm();await h.ctx.flush();
+ const after=mailRow(h,v.reference);assert.equal(after.delivery_state,"delivered");assert.equal(after.delivery_next_check,0);assert.equal(brevoPostCalls.length,1);assert.equal(brevoEventCalls,1);
+ const dashboard=await (await h.call("owner","/api/dashboard?from="+v.day+"&to="+v.day,{cookie})).json();
+ assert.equal(dashboard.turns[0].mail_delivery.state,"delivered");
+ const pub=await (await h.call("client","/api/booking",{method:"POST",body:{lookup:v.lookup}})).text();
+ assert(!pub.includes("delivery_event_at")&&!pub.includes("delivery@example.invalid"));
+});
+await test("Delivery: bounce is surfaced, never automatically resent",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie);
+ const v=await googleBook(h,cookie,barber,600,"bounce@example.invalid"),m=mailRow(h,v.reference);
+ brevoEventRows=[{messageId:m.message_id,email:"bounce@example.invalid",event:"hard_bounce",date:new Date().toISOString()}];
+ h.storage.db.prepare("UPDATE booking_emails SET delivery_next_check=? WHERE appointment=?").run(Date.now()-1,v.reference);
+ await h.doObj.alarm();await h.ctx.flush();
+ assert.equal(mailRow(h,v.reference).delivery_state,"bounced");assert.equal(mailRow(h,v.reference).delivery_next_check,0);
+ await h.doObj.alarm();await h.ctx.flush();assert.equal(brevoPostCalls.length,1);
+});
+await test("Delivery: event rate limits defer checks without resending",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie);
+ const v=await googleBook(h,cookie,barber),before=Date.now();brevoEventStatus=429;
+ h.storage.db.prepare("UPDATE booking_emails SET delivery_next_check=? WHERE appointment=?").run(before-1,v.reference);
+ await h.doObj.alarm();await h.ctx.flush();const m=mailRow(h,v.reference);
+ assert(m.delivery_next_check>=before+120000);assert.equal(m.delivery_checks,0);assert.equal(brevoPostCalls.length,1);
+});
+await test("Delivery: missing configuration cannot spin alarms",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie);
+ const v=await googleBook(h,cookie,barber);
+ h.env.BREVO_API_KEY="";
+ h.storage.db.prepare("UPDATE booking_emails SET delivery_next_check=? WHERE appointment=?").run(Date.now()-1,v.reference);
+ await h.doObj.alarm();await h.ctx.flush();assert(mailRow(h,v.reference).delivery_next_check>Date.now()+200000);assert.equal(brevoEventCalls,0);
+});
+await test("Delivery: repair only recent never-attempted confirmed outbox rows",async()=>{
+ const h=createHarness(),cookie=await h.ownerCookie(),barber=await h.seedBarber(cookie);
+ const v=await googleBook(h,cookie,barber,600,"repair@example.invalid");
+ const db=h.storage.db;
+ // Simulate a crash between legacy state transition and enqueue, without a prior send.
+ db.prepare("UPDATE booking_emails SET state='idle',attempts=0,sent_at=0,provider='',idempotency_key='',ambiguous_since=0,next_retry=0,delivery_next_check=0 WHERE appointment=?").run(v.reference);
+ brevoPostCalls.length=0;brevoDelivered.length=0;brevoIdemMap.clear();
+ await h.doObj.alarm();await h.ctx.flush();assert.equal(mailRow(h,v.reference).state,"sent");assert.equal(brevoPostCalls.length,1);
+ db.prepare("UPDATE booking_emails SET state='idle',attempts=1,sent_at=0,delivery_next_check=0 WHERE appointment=?").run(v.reference);
+ await h.doObj.alarm();await h.ctx.flush();assert.equal(brevoPostCalls.length,1);
 });
