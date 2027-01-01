@@ -73,8 +73,12 @@ const txt=(v,max)=>typeof v==="string"&&v.trim().length>0&&v.trim().length<=max?
 const phone=v=>typeof v==="string"&&/^[+()\d .-]{7,28}$/.test(v)&&/^\d{7,15}$/.test(v.replace(/\D/g,""))?v.trim():null;
 const int=(v,min,max)=>Number.isInteger(v)&&v>=min&&v<=max;
 const weekday=d=>new Date(d+"T12:00Z").getUTCDay();
+// Keep the retired service definition for historical appointments only.
 const catalog=id=>services.find(s=>s.id===id);
-const allServiceIds=services.map(s=>s.id);
+const activeServices=services.filter(s=>s.id!=="corte");
+const activeService=id=>activeServices.find(s=>s.id===id);
+const allServiceIds=activeServices.map(s=>s.id);
+const currentStaffServices=b=>b?.service_ids==null?b:{...b,service_ids:(b.service_ids.split(",").filter(id=>id!=="corte").join(",")||"none")};
 // Only compressed JPEG avatars, never executable or remote image URLs.
 const photoOK=v=>{
   if(typeof v!=="string"||v.length>15500||!/^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(v))return false;
@@ -203,7 +207,7 @@ export class NuevaAgenda {
   rows(q,...a){return this.sql.exec(q,...a).toArray()}
   row(q,...a){return this.rows(q,...a)[0]||null}
   run(q,...a){return this.sql.exec(q,...a).rowsWritten}
-  publicStaff(photos=false){return this.rows("SELECT id,name,days,opening,closing,sat_opening,saturday,service_ids,specialty"+(photos?",photo":"")+" FROM staff WHERE active=1 ORDER BY name")}
+  publicStaff(photos=false){return this.rows("SELECT id,name,days,opening,closing,sat_opening,saturday,service_ids,specialty"+(photos?",photo":"")+" FROM staff WHERE active=1 ORDER BY name").map(currentStaffServices)}
   staffInfo(id){return typeof id==="string"&&id.length<=80?this.row("SELECT * FROM staff WHERE id=?",id):null}
   async session(req){
     const raw=readCookie(req);if(!raw)return null;
@@ -237,7 +241,7 @@ export class NuevaAgenda {
     return this.run("UPDATE appointments SET status='expired',expires=0,version=version+1 WHERE status='pending' AND expires>0 AND expires<=? AND NOT EXISTS (SELECT 1 FROM mp_orders m WHERE m.appointment=appointments.id AND m.state NOT IN ('cancelled','failed','expired'))",now);
   }
   slots(barber,service,day){
-    let b=this.staffInfo(barber),s=catalog(service);
+    let b=this.staffInfo(barber),s=activeService(service);
     if(!b?.active||!s||!offers(b,service)||!dateOK(day)||day<today()||day>addDays(today(),60)||!b.days.split(",").map(Number).includes(weekday(day)))return [];
     if(closureReason(day))return [];
     if(this.row("SELECT 1 FROM attendance WHERE barber=? AND day=? AND absent>0",barber,day))return [];
@@ -310,6 +314,7 @@ export class NuevaAgenda {
       if(previous.status==="booked"&&previousMail?.recipient&&["queued","failed","ambiguous"].includes(previousMail.state)&&previousMail.next_retry>0&&previousMail.next_retry<=Date.now())this.dispatchInBackground(previous.id);
       return this.bookingReply(previous,this.staffInfo(previous.barber),200);
     }
+    if(!activeService(s.id))return error("Este servicio ya no está disponible para nuevas reservas.",409);
     const closure=closureReason(p.day);
     if(closure)return json({error:"El local estará cerrado: "+closure+". Elegí otro día.",closure},409);
     if(payment&&p.day===today()&&p.start<minuteNow()+30)return error("Para pagar online elegí un turno con al menos 30 minutos de anticipación. También podés consultar por WhatsApp.",409);
@@ -1130,9 +1135,9 @@ export class NuevaAgenda {
     });
   }
   aiContext(site,p,who){
-    const day=today(),stamp=new Date(Date.now()).toISOString(),base={fechaLocal:day,actualizadoUTC:stamp,moneda:"ARS",servicios:services.map(({id,name,price,min})=>({id,name,price,min}))};
+    const day=today(),stamp=new Date(Date.now()).toISOString(),base={fechaLocal:day,actualizadoUTC:stamp,moneda:"ARS",servicios:activeServices.map(({id,name,price,min})=>({id,name,price,min}))};
     if(site==="client"){
-      const selected=catalog(p.service)||services[0],requested=dateOK(p.day)&&p.day>=day&&p.day<=addDays(day,60)?p.day:day;
+      const selected=activeService(p.service)||activeServices[0],requested=dateOK(p.day)&&p.day>=day&&p.day<=addDays(day,60)?p.day:day;
       const team=this.publicStaff(),picked=team.find(b=>b.id===p.barber);
       const dates=[requested,addDays(requested,1),addDays(requested,2)].filter(d=>d<=addDays(day,60));
       const barbers=(picked?[picked]:team).slice(0,12);
@@ -1185,8 +1190,8 @@ export class NuevaAgenda {
       if(!dateOK(from)||!dateOK(to)||from>to||to>addDays(from,62))return error("Elegí un período válido de hasta 63 días.");
     }else{
       if(p.day&&(!dateOK(p.day)||p.day<today()||p.day>addDays(today(),60)))return error("Elegí una fecha válida dentro de los próximos 60 días.");
-      if(p.service&&!catalog(p.service))return error("El servicio no está disponible.");
-      if(p.compare&&!catalog(p.compare))return error("El segundo servicio no está disponible.");
+      if(p.service&&!activeService(p.service))return error("El servicio no está disponible.");
+      if(p.compare&&!activeService(p.compare))return error("El segundo servicio no está disponible.");
       if(p.start&&!/^([01]\d|2[0-3]):[0-5]\d$/.test(p.start)||p.end&&!/^([01]\d|2[0-3]):[0-5]\d$/.test(p.end)||p.start&&p.end&&p.start>p.end)return error("Elegí una franja horaria válida.");
     }
     const ip=await hash(req.headers.get("cf-connecting-ip")||"unknown");
@@ -1271,7 +1276,7 @@ export class NuevaAgenda {
       if(this.expire())this.broadcast();
       if(path==="/api/mp/webhook"&&site==="owner")return await this.webhookMP(req);
       if(path==="/api/calendar.ics"&&req.method==="GET")return await this.calendarICS(req,u);
-      if(path==="/api/public"&&req.method==="GET")return json({services,barbers:this.publicStaff(true),today:today(),maxDate:addDays(today(),60),closures:closuresBetween(today(),addDays(today(),60)),payments:this.mpFeatures(),email:this.emailFeatures()});
+      if(path==="/api/public"&&req.method==="GET")return json({services:activeServices,barbers:this.publicStaff(true),today:today(),maxDate:addDays(today(),60),closures:closuresBetween(today(),addDays(today(),60)),payments:this.mpFeatures(),email:this.emailFeatures()});
       if(path==="/api/slots"&&req.method==="GET")return json(this.available(u.searchParams.get("barber"),u.searchParams.get("service"),u.searchParams.get("day")));
       let p={};if(req.method==="POST"){const raw=await req.text();if(raw.length>20000)return error("Solicitud demasiado grande.",413);try{p=JSON.parse(raw)}catch{return error("Datos incorrectos.")}if(!p||typeof p!=="object"||Array.isArray(p))return error("Datos incorrectos.")}
       if(path==="/api/login"&&req.method==="POST"){if(p.role!==site)return error("Este acceso pertenece a otro sitio.",403);return await this.signIn(req,p)}
@@ -1323,7 +1328,7 @@ export class NuevaAgenda {
         const mpAlerts=who.role==="owner"?this.rows("SELECT m.appointment AS id,m.state,m.mode,m.amount,m.captured,m.order_id,m.provider_detail,t.day,t.start,t.service_name FROM mp_orders m JOIN appointments t ON t.id=m.appointment WHERE m.mode<>'test' AND (m.review=1 OR (t.status='expired' AND m.state IN ('creating','checkout','processing'))) ORDER BY m.created DESC LIMIT 30"):[];
         // Owner-only recent cash requests, independent of the agenda's date filter. No client identity in alert payload.
         const recentLocal=who.role==="owner"?this.rows("SELECT id,barber,day,start,service_name,price,status FROM appointments WHERE day>=? AND NOT EXISTS (SELECT 1 FROM mp_orders m WHERE m.appointment=appointments.id) AND (status='pending' OR (status='booked' AND request_key LIKE 'client:%' AND created>=?)) ORDER BY created DESC LIMIT 30",today(),Date.now()-86400000):[];
-        return json({session:who,barbers:bars,services,turns:turns.map(clean),attendance,shiftsToday,currentTurns:currentTurns.map(clean),mpAlerts,mailAlerts,recentLocal,from,to,today:today(),updated:Date.now(),minute:minuteNow()});
+        return json({session:who,barbers:bars.map(currentStaffServices),services:activeServices,turns:turns.map(clean),attendance,shiftsToday,currentTurns:currentTurns.map(clean),mpAlerts,mailAlerts,recentLocal,from,to,today:today(),updated:Date.now(),minute:minuteNow()});
       }
       if(path==="/api/book"&&req.method==="POST")return this.create(p,who,null,u.origin);
       if(path==="/api/staff"&&req.method==="POST"){
@@ -1341,9 +1346,9 @@ export class NuevaAgenda {
         if(!name||!int(commission,0,100)||!Array.isArray(days)||!days.length||days.some(d=>!int(d,2,6))||!int(opening,0,1438)||!int(closing,opening+1,1439)||!int(satOpening,0,1438)||!int(saturday,satOpening+1,1439))return error("Revisá el nombre, la comisión y que cada cierre sea posterior a la apertura del mismo día.");
         const existing=p.id?this.staffInfo(p.id):null;if(p.id&&!existing)return error("Ficha no encontrada.",404);
         if(existing&&(!int(p.version,1,1e9)||p.version!==existing.version))return error("La ficha cambió. Volvé a abrirla.",409);
-        const serviceIds=p.service_ids===undefined?(existing?.service_ids?.split(",")||allServiceIds):p.service_ids;
+        const serviceIds=p.service_ids===undefined?(existing?.service_ids?.split(",").filter(id=>!!activeService(id))||allServiceIds):p.service_ids;
         const specialty=p.specialty===undefined?(existing?.specialty||""):typeof p.specialty==="string"?p.specialty.trim():null;
-        if(!Array.isArray(serviceIds)||!serviceIds.length||serviceIds.length>allServiceIds.length||serviceIds.some(id=>!catalog(id))||specialty===null||specialty.length>70)return error("Elegí al menos un servicio válido y una especialidad breve.");
+        if(!Array.isArray(serviceIds)||!serviceIds.length||serviceIds.length>allServiceIds.length||serviceIds.some(id=>!activeService(id))||specialty===null||specialty.length>70)return error("Elegí al menos un servicio válido y una especialidad breve.");
         const chosen=[...new Set(serviceIds)].join(",");
         const photo=p.photo===undefined?(existing?.photo||null):p.photo;
         if(photo!==null&&!photoOK(photo))return error("La foto debe ser una imagen JPEG comprimida válida.");
@@ -1351,7 +1356,7 @@ export class NuevaAgenda {
         if(p.password&&equal(await hash(p.password),await hash(this.env.OWNER_PASSWORD)))return error("Usá otra contraseña para el barbero.");
         const verifier=p.password?await derive(p.password,"v2-"+token().slice(0,48)):existing.verifier,id=existing?.id||crypto.randomUUID(),active=p.active===false?0:1;
         if(existing&&this.staffInfo(id)?.version!==existing.version)return error("La ficha cambió mientras se procesaba. Volvé a abrirla.",409);
-        const conflicts=this.rows(`SELECT day,start,duration,service FROM appointments WHERE barber=? AND day>=? AND status IN ('pending','booked') AND ${LIVE_APPT}`,id,today()).some(t=>!active||!serviceIds.includes(t.service)||!days.includes(weekday(t.day))||t.start<(weekday(t.day)===6?satOpening:opening)||t.start+t.duration>(weekday(t.day)===6?saturday:closing));
+        const conflicts=this.rows(`SELECT day,start,duration,service FROM appointments WHERE barber=? AND day>=? AND status IN ('pending','booked') AND ${LIVE_APPT}`,id,today()).some(t=>!active||(!serviceIds.includes(t.service)&&t.service!=="corte")||!days.includes(weekday(t.day))||t.start<(weekday(t.day)===6?satOpening:opening)||t.start+t.duration>(weekday(t.day)===6?saturday:closing));
         if(conflicts)return error("Hay turnos pendientes o confirmados incompatibles con los horarios o servicios. Resolvelos primero.",409);
         if(existing){
           if(!this.run("UPDATE staff SET name=?,active=?,verifier=?,commission=?,days=?,opening=?,closing=?,sat_opening=?,saturday=?,service_ids=?,specialty=?,photo=?,version=version+1 WHERE id=? AND version=?",name,active,verifier,commission,[...new Set(days)].join(","),opening,closing,satOpening,saturday,chosen,specialty,photo,id,p.version))return error("La ficha cambió. Actualizá.",409);
