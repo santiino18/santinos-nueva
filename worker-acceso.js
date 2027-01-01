@@ -72,6 +72,7 @@ const addDays=(d,n)=>new Date(Date.parse(d+"T12:00Z")+n*86400000).toISOString().
 const txt=(v,max)=>typeof v==="string"&&v.trim().length>0&&v.trim().length<=max?v.trim():null;
 const phone=v=>typeof v==="string"&&/^[+()\d .-]{7,28}$/.test(v)&&/^\d{7,15}$/.test(v.replace(/\D/g,""))?v.trim():null;
 const int=(v,min,max)=>Number.isInteger(v)&&v>=min&&v<=max;
+const hiddenOld=t=>t?.hidden_from_lists===1&&["cancelled","expired"].includes(t.status);
 const weekday=d=>new Date(d+"T12:00Z").getUTCDay();
 // Keep the retired service definition for historical appointments only.
 const catalog=id=>services.find(s=>s.id===id);
@@ -159,6 +160,17 @@ export class NuevaAgenda {
     if(!columns.some(c=>c.name==="request_choice"))this.sql.exec("ALTER TABLE appointments ADD COLUMN request_choice TEXT");
     if(!columns.some(c=>c.name==="request_key"))this.sql.exec("ALTER TABLE appointments ADD COLUMN request_key TEXT");
     if(!columns.some(c=>c.name==="archived_at"))this.sql.exec("ALTER TABLE appointments ADD COLUMN archived_at INTEGER NOT NULL DEFAULT 0");
+    // Hide only the cancelled/expired records already present at the request
+    // cutoff. Never delete appointments or payment evidence. Future changes
+    // remain visible, including a reactivated appointment.
+    if(!columns.some(c=>c.name==="hidden_from_lists"))this.sql.exec("ALTER TABLE appointments ADD COLUMN hidden_from_lists INTEGER NOT NULL DEFAULT 0");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS visibility_migrations(name TEXT PRIMARY KEY)");
+    if(!this.row("SELECT name FROM visibility_migrations WHERE name=?", "old-cancelled-expired-v1")){
+      this.sql.exec("UPDATE appointments SET hidden_from_lists=1 WHERE created<=? AND status IN ('cancelled','expired')", Date.parse("2027-01-01T19:17:41Z"));
+      this.sql.exec("INSERT OR IGNORE INTO visibility_migrations(name) VALUES (?)", "old-cancelled-expired-v1");
+    }
+    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS show_reactivated_appointment AFTER UPDATE OF status ON appointments WHEN NEW.hidden_from_lists=1 AND NEW.status NOT IN ('cancelled','expired') BEGIN UPDATE appointments SET hidden_from_lists=0 WHERE id=NEW.id; END`);
+
     this.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS appointment_request_key ON appointments(request_key) WHERE request_key IS NOT NULL");
     this.sql.exec("CREATE TABLE IF NOT EXISTS attendance(barber TEXT NOT NULL,day TEXT NOT NULL,started INTEGER NOT NULL DEFAULT 0,ended INTEGER NOT NULL DEFAULT 0,absent INTEGER NOT NULL DEFAULT 0,reason TEXT NOT NULL DEFAULT '',PRIMARY KEY(barber,day))");
     this.sql.exec("CREATE INDEX IF NOT EXISTS attendance_range ON attendance(day,barber)");
@@ -1075,6 +1087,12 @@ export class NuevaAgenda {
   async bookingView(req,p){
     if(typeof p.lookup!=="string"||!/^([a-f0-9]{64})$/.test(p.lookup))return error("Referencia inválida.");
     if(!await this.permit(req,"booking-view",30,60000))return error("Esperá antes de consultar nuevamente.",429);
+    // Visibility checks must not query or modify a payment provider.
+    if(p.visibility_only===true){
+      const t=this.row("SELECT a.* FROM appointments a JOIN mp_orders m ON m.appointment=a.id WHERE m.lookup=? UNION ALL SELECT a.* FROM appointments a JOIN booking_emails e ON e.appointment=a.id WHERE e.view_token=? LIMIT 1",p.lookup,p.lookup);
+      if(!t)return error("No encontramos un turno con esa referencia.",404);
+      return json({lookup:p.lookup,hide_from_lists:hiddenOld(t)});
+    }
     const m=this.row("SELECT * FROM mp_orders WHERE lookup=?",p.lookup);
     if(m){
       const cfg=mpConfig(this.env),now=Date.now();
@@ -1083,13 +1101,13 @@ export class NuevaAgenda {
         await this.pollPayment(this.mpInfo(m.appointment),cfg,now);await this.scheduleMP();
       }
       const fm=this.mpInfo(m.appointment),ft=this.row("SELECT * FROM appointments WHERE id=?",m.appointment);
-      return json(this.mpView(fm,ft,true));
+      return json({...this.mpView(fm,ft,true),hide_from_lists:hiddenOld(ft)});
     }
     const mail=this.row("SELECT * FROM booking_emails WHERE view_token=?",p.lookup);
     if(!mail)return error("No encontramos un turno con esa referencia.",404);
     const t=this.row("SELECT * FROM appointments WHERE id=?",mail.appointment);
     if(!t)return error("No encontramos un turno con esa referencia.",404);
-    return json(this.localView(t,mail));
+    return json({...this.localView(t,mail),hide_from_lists:hiddenOld(t)});
   }
   async calendarICS(req,u){
     const turno=u.searchParams.get("turno")||"";
@@ -1328,7 +1346,7 @@ export class NuevaAgenda {
         const mpAlerts=who.role==="owner"?this.rows("SELECT m.appointment AS id,m.state,m.mode,m.amount,m.captured,m.order_id,m.provider_detail,t.day,t.start,t.service_name FROM mp_orders m JOIN appointments t ON t.id=m.appointment WHERE m.mode<>'test' AND (m.review=1 OR (t.status='expired' AND m.state IN ('creating','checkout','processing'))) ORDER BY m.created DESC LIMIT 30"):[];
         // Owner-only recent cash requests, independent of the agenda's date filter. No client identity in alert payload.
         const recentLocal=who.role==="owner"?this.rows("SELECT id,barber,day,start,service_name,price,status FROM appointments WHERE day>=? AND NOT EXISTS (SELECT 1 FROM mp_orders m WHERE m.appointment=appointments.id) AND (status='pending' OR (status='booked' AND request_key LIKE 'client:%' AND created>=?)) ORDER BY created DESC LIMIT 30",today(),Date.now()-86400000):[];
-        return json({session:who,barbers:bars.map(currentStaffServices),services:activeServices,turns:turns.map(clean),attendance,shiftsToday,currentTurns:currentTurns.map(clean),mpAlerts,mailAlerts,recentLocal,from,to,today:today(),updated:Date.now(),minute:minuteNow()});
+        return json({session:who,barbers:bars.map(currentStaffServices),services:activeServices,turns:turns.filter(t=>!hiddenOld(t)).map(clean),attendance,shiftsToday,currentTurns:currentTurns.filter(t=>!hiddenOld(t)).map(clean),mpAlerts,mailAlerts,recentLocal,from,to,today:today(),updated:Date.now(),minute:minuteNow()});
       }
       if(path==="/api/book"&&req.method==="POST")return this.create(p,who,null,u.origin);
       if(path==="/api/staff"&&req.method==="POST"){
