@@ -18,6 +18,7 @@ const MP_START_LIMIT=8,MAIL_CONCURRENCY=3,MAIL_DRAIN_LIMIT=12;
 const LIVE_APPT="NOT EXISTS (SELECT 1 FROM mp_orders m WHERE m.appointment=appointments.id AND m.mode='test')";
 
 const services = Object.freeze([
+  {id:"personalizado",name:"Corte personalizado",price:20000,min:40},
   {id:"corte",name:"Corte Clásico o Degradé",price:20000,min:40},
   {id:"combo",name:"Combo Corte + Barba",price:28000,min:60},
   {id:"barba",name:"Perfilado y Barba",price:15000,min:25},
@@ -142,6 +143,14 @@ export class NuevaAgenda {
     if(!staffColumns.some(c=>c.name==="service_ids"))this.sql.exec("ALTER TABLE staff ADD COLUMN service_ids TEXT");
     if(!staffColumns.some(c=>c.name==="specialty"))this.sql.exec("ALTER TABLE staff ADD COLUMN specialty TEXT NOT NULL DEFAULT ''");
     if(!staffColumns.some(c=>c.name==="photo"))this.sql.exec("ALTER TABLE staff ADD COLUMN photo TEXT");
+    // Add the new general service once for barbers who already offer haircuts.
+    // Future owner changes to service_ids remain authoritative.
+    this.sql.exec("CREATE TABLE IF NOT EXISTS catalog_migrations (name TEXT PRIMARY KEY)");
+    if(!this.row("SELECT name FROM catalog_migrations WHERE name=?", "personalizado-v1")){
+      this.sql.exec("UPDATE staff SET service_ids=service_ids || ',personalizado' WHERE service_ids IS NOT NULL AND instr(',' || service_ids || ',', ',corte,')>0 AND instr(',' || service_ids || ',', ',personalizado,')=0");
+      this.sql.exec("INSERT OR IGNORE INTO catalog_migrations(name) VALUES (?)", "personalizado-v1");
+    }
+
     const columns=this.rows("PRAGMA table_info(appointments)");
     if(!columns.some(c=>c.name==="request_choice"))this.sql.exec("ALTER TABLE appointments ADD COLUMN request_choice TEXT");
     if(!columns.some(c=>c.name==="request_key"))this.sql.exec("ALTER TABLE appointments ADD COLUMN request_key TEXT");
